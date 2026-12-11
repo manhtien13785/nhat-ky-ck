@@ -234,6 +234,7 @@ document.addEventListener('click', (ev) => attempt(async () => {
     render();
   }
   if (t.id === 'run') {
+    if (!cfg.token) throw new Error('Máy này chưa có token: dán token vào ô phía trên rồi bấm "Lưu kết nối".');
     const r = await gh('actions/workflows/daily.yml/dispatches', { method: 'POST', body: JSON.stringify({ ref: 'main' }) });
     if (!r.ok) throw new Error('Không gọi được workflow: HTTP ' + r.status);
     msg('Đã yêu cầu cập nhật. Mở lại app sau vài phút.');
