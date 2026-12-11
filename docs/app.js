@@ -3,11 +3,29 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const vnd = (n) => Math.round(n).toLocaleString('vi-VN');
 const short = (n) => (Math.abs(n) >= 1e9 ? (n / 1e9).toFixed(2) + ' tỷ' : Math.abs(n) >= 1e6 ? (n / 1e6).toFixed(1) + ' tr' : vnd(n));
 const pct = (n) => (n > 0 ? '+' : '') + n.toFixed(1) + '%';
+const pctOr = (n) => (n == null ? '—' : pct(n));
 const cls = (n) => (n > 0 ? 'up' : n < 0 ? 'down' : '');
 const dmy = (d) => (d ? d.split('-').reverse().join('/') : '?');
 const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? esc(u) : '#');
+const sum = (a, f) => a.reduce((t, x) => t + (f(x) || 0), 0);
+const uniq = (a) => [...new Set(a.filter(Boolean))].sort();
 
-const state = { portfolio: null, report: null, tab: 'rec', pass: '', filter: '' };
+const TITLES = { home: 'Tổng quan', rec: 'Khuyến nghị', hold: 'Danh mục', signal: 'Tín hiệu kỹ thuật', events: 'Lịch quyền',
+  news: 'Tin tức', log: 'Nhật ký giao dịch', perf: 'Hiệu quả đã chốt', set: 'Cài đặt' };
+const ACTIONS = ['BÁN', 'CẮT LỖ', 'GIẢM TỶ TRỌNG', 'CHỐT LỜI MỘT PHẦN', 'MUA THÊM', 'GIỮ', 'THEO DÕI'];
+const ACTION_COLOR = { 'BÁN': 'var(--crit)', 'CẮT LỖ': 'var(--crit)', 'GIẢM TỶ TRỌNG': 'var(--serious)',
+  'CHỐT LỜI MỘT PHẦN': 'var(--warn)', 'MUA THÊM': 'var(--good)', 'GIỮ': 'var(--c1)', 'THEO DÕI': 'var(--c8)' };
+const QUICK = {
+  breakout: ['Vượt đỉnh 20 phiên', (x) => x.breakout],
+  oversold: ['RSI dưới 30', (x) => x.rsi != null && x.rsi < 30],
+  overbought: ['RSI trên 70', (x) => x.rsi > 70],
+  above50: ['Giá trên MA50', (x) => x.ma50 && x.price > x.ma50],
+  volume: ['Khối lượng đột biến', (x) => x.vol_ratio >= 1.5],
+};
+
+const noFilter = () => ({ q: '', sector: '', floor: '', action: '', trend: '', pl: '', quick: '', sort: 'value', dir: -1,
+  side: '', year: '', kind: '', when: '', scope: '', limit: 100 });
+const state = { portfolio: null, report: null, run: null, tab: 'home', pass: '', f: noFilter() };
 const cfg = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!cfg.repo && location.hostname.endsWith('.github.io'))
   cfg.repo = location.hostname.split('.')[0] + '/' + location.pathname.split('/')[1];
@@ -32,6 +50,7 @@ async function readFile(name) {
     ? await gh(`contents/data/${name}`, { headers: { Accept: 'application/vnd.github.raw+json' } })
     : await fetch(`https://raw.githubusercontent.com/${cfg.repo}/main/data/${name}?t=${Date.now()}`);
   if (r.status === 404) return null;
+  if (r.status === 401) throw new Error('Token không đúng hoặc đã hết hạn.');
   if (!r.ok) throw new Error(`Không tải được ${name} (HTTP ${r.status})`);
   return r.text();
 }
@@ -48,6 +67,14 @@ async function writeFile(name, text) {
   if (!r.ok) throw new Error('Không ghi được lên GitHub: HTTP ' + r.status);
 }
 
+async function loadRun() {
+  if (!cfg.repo) return;
+  try {
+    const r = await gh('actions/workflows/daily.yml/runs?per_page=1');
+    if (r.ok) state.run = (await r.json()).workflow_runs[0] || null;
+  } catch { /* chỉ để hiển thị trạng thái */ }
+}
+
 async function savePortfolio() {
   const p = state.portfolio;
   Object.assign(p, computeHoldings(p.trades, p.manual, p.overrides), { updated: new Date().toISOString() });
@@ -62,9 +89,7 @@ const empty = () => ({ trades: [], manual: [], overrides: {}, holdings: [], issu
 
 async function load() {
   let p = null, r = null;
-  if (cfg.repo) {
-    [p, r] = await Promise.all([readFile('portfolio.enc'), readFile('report.enc')]);
-  }
+  if (cfg.repo) [p, r] = await Promise.all([readFile('portfolio.enc'), readFile('report.enc')]);
   // Lấy bản mới hơn giữa GitHub và máy này (máy chưa có token chỉ lưu được tại chỗ).
   const local = localStorage.getItem('portfolio');
   const remote = p ? await decryptJson(p, state.pass) : null;
@@ -86,143 +111,335 @@ async function unlock(pass) {
   $('#lock').hidden = true;
   $('#app').hidden = false;
   msg('');
-  if (!state.portfolio.trades.length) state.tab = 'set';
+  if (!state.portfolio.holdings.length) state.tab = 'set';
   render();
+  await loadRun();
+  header();
 }
 
-// ---------- Hiển thị ----------
-const rows = () => {
+// ---------- Dữ liệu hiển thị ----------
+function rows() {
   const stocks = Object.fromEntries((state.report?.stocks || []).map((s) => [s.code, s]));
-  return state.portfolio.holdings.map((h) => {
+  const list = state.portfolio.holdings.map((h) => {
     const s = stocks[h.code] || {};
-    const value = s.price ? s.price * h.qty : 0;
     const cost = h.avg * h.qty;
-    return { ...h, ...s, qty: h.qty, avg: h.avg, value, cost, pnl: s.price && cost ? ((value - cost) / cost) * 100 : null };
+    const value = s.price ? s.price * h.qty : cost;
+    return { ...s, ...h, value, cost, gain: s.price ? value - cost : null,
+      pnl: s.price && cost ? ((value - cost) / cost) * 100 : null,
+      today: s.price ? (value * s.change) / (100 + s.change) : null,
+      act: s.ai?.action || s.rule?.action || null, sector: s.sector || 'Chưa phân ngành' };
   });
-};
+  const total = sum(list, (x) => x.value);
+  for (const x of list) x.weight = total ? (x.value / total) * 100 : 0;
+  return list;
+}
+
+function filtered() {
+  const f = state.f;
+  const list = rows().filter((x) =>
+    (!f.q || x.code.includes(f.q.toUpperCase())) &&
+    (!f.sector || x.sector === f.sector) && (!f.floor || x.floor === f.floor) &&
+    (!f.action || x.act === f.action) && (!f.trend || x.trend === f.trend) &&
+    (!f.pl || (f.pl === 'gain' ? x.pnl > 0 : f.pl === 'loss' ? x.pnl < 0 : x.pnl <= -20)) &&
+    (!f.quick || QUICK[f.quick][1](x)));
+  const k = f.sort;
+  return list.sort((a, b) => k === 'code' ? a.code.localeCompare(b.code) * -f.dir
+    : k === 'act' ? (ACTIONS.indexOf(a.act) - ACTIONS.indexOf(b.act)) * -f.dir || b.value - a.value
+    : ((a[k] ?? -Infinity) - (b[k] ?? -Infinity)) * f.dir);
+}
+
+// ---------- Thành phần ----------
+const kpi = (label, value, sub, color, c = '') =>
+  `<div class="kpi" style="--k:${color}"><span>${label}</span><b class="${c}">${value}</b><small class="${c}">${sub || '&nbsp;'}</small></div>`;
+const tag = (a) => (a ? `<span class="tag ${a === 'CHỐT LỜI MỘT PHẦN' ? 'dark' : ''}" style="--k:${ACTION_COLOR[a]}">${esc(a)}</span>` : '<span class="soft">chưa có</span>');
+const option = (value, label, cur) => `<option value="${esc(value)}"${value === cur ? ' selected' : ''}>${esc(label)}</option>`;
+const select = (key, all, items) =>
+  `<select data-f="${key}">${option('', all, state.f[key])}${items.map((i) => Array.isArray(i) ? option(i[0], i[1], state.f[key]) : option(i, i, state.f[key])).join('')}</select>`;
+const search = (ph) => `<input type="search" data-f="q" placeholder="${ph}" value="${esc(state.f.q)}">`;
+
+function stockFilters(quick) {
+  const all = rows();
+  return `<section class="card filters">${search('🔍 Tìm mã')}
+    ${select('sector', 'Mọi ngành', uniq(all.map((x) => x.sector)))}
+    ${select('floor', 'Mọi sàn', uniq(all.map((x) => x.floor)))}
+    ${select('action', 'Mọi khuyến nghị', ACTIONS)}
+    ${select('trend', 'Mọi xu hướng', ['Tăng', 'Đi ngang', 'Giảm'])}
+    ${select('pl', 'Lãi và lỗ', [['gain', 'Đang lãi'], ['loss', 'Đang lỗ'], ['deep', 'Lỗ trên 20%']])}
+    <select data-f="sort">${[['value', 'Xếp: giá trị'], ['pnl', 'Xếp: % lãi/lỗ'], ['change', 'Xếp: biến động hôm nay'], ['act', 'Xếp: khuyến nghị'], ['rsi', 'Xếp: RSI'], ['code', 'Xếp: mã']].map(([v, l]) => option(v, l, state.f.sort)).join('')}</select>
+    <button data-reset="1">Xoá lọc</button>
+    ${quick ? `<div class="chips">${Object.entries(QUICK).map(([k, [label]]) => `<button class="chip ${state.f.quick === k ? 'on' : ''}" data-quick="${k}">${label}</button>`).join('')}</div>` : ''}
+  </section>`;
+}
 
 function spark(a) {
   if (!a || a.length < 2) return '';
-  const min = Math.min(...a), max = Math.max(...a), w = 100, h = 28;
-  const pts = a.map((v, i) => `${((i / (a.length - 1)) * w).toFixed(1)},${(h - ((v - min) / (max - min || 1)) * h).toFixed(1)}`).join(' ');
-  return `<svg class="spark ${cls(a[a.length - 1] - a[0])}" viewBox="0 -1 ${w} ${h + 2}" preserveAspectRatio="none"><polyline points="${pts}"/></svg>`;
+  const min = Math.min(...a), max = Math.max(...a);
+  const pts = a.map((v, i) => `${((i / (a.length - 1)) * 100).toFixed(1)},${(28 - ((v - min) / (max - min || 1)) * 28).toFixed(1)}`).join(' ');
+  return `<svg class="spark ${cls(a[a.length - 1] - a[0])}" viewBox="0 -1 100 30" preserveAspectRatio="none" data-tip="60 phiên: thấp ${vnd(min)}, cao ${vnd(max)}"><polyline points="${pts}"/></svg>`;
 }
 
-const actionClass = (a) => (/BÁN|CẮT|GIẢM|CHỐT/.test(a || '') ? 'down' : /MUA/.test(a || '') ? 'up' : '');
-const rank = (a) => ['BÁN', 'CẮT LỖ', 'GIẢM TỶ TRỌNG', 'CHỐT LỜI MỘT PHẦN', 'MUA THÊM', 'GIỮ', 'THEO DÕI'].indexOf(a);
+function donut(parts) {
+  const total = sum(parts, (p) => p.value);
+  if (!total) return '<p class="muted">Chưa có dữ liệu</p>';
+  let at = 0;
+  const arcs = parts.map((p) => {
+    const share = (p.value / total) * 100;
+    const arc = `<circle r="15.915" cx="21" cy="21" fill="none" stroke="${p.color}" stroke-width="7" stroke-dasharray="${Math.max(share - 0.5, 0.2)} ${100 - Math.max(share - 0.5, 0.2)}" stroke-dashoffset="${25 - at}" data-tip="${esc(p.label)}: ${short(p.value)} (${share.toFixed(1)}%)"/>`;
+    at += share;
+    return arc;
+  }).join('');
+  return `<div class="donut"><svg viewBox="0 0 42 42">${arcs}<text x="21" y="22.5" text-anchor="middle" font-size="4.6" font-weight="700" fill="currentColor">${short(total)}</text></svg>
+    <div class="legend">${parts.map((p) => `<div style="--k:${p.color}"><i></i><span>${esc(p.label)}</span><b>${((p.value / total) * 100).toFixed(1)}%</b></div>`).join('')}</div></div>`;
+}
+
+// 7 nhóm lớn nhất giữ màu riêng, phần còn lại gộp "Khác".
+function allocation(list, key) {
+  const groups = {};
+  for (const x of list) groups[x[key]] = (groups[x[key]] || 0) + x.value;
+  const sorted = Object.entries(groups).sort((a, b) => b[1] - a[1]);
+  const parts = sorted.slice(0, 7).map(([label, value], i) => ({ label, value, color: `var(--c${i + 1})` }));
+  const rest = sum(sorted.slice(7), (g) => g[1]);
+  if (rest) parts.push({ label: 'Khác', value: rest, color: 'var(--c8)' });
+  return parts;
+}
+
+function bars(items, fmt) {
+  const max = Math.max(...items.map((i) => Math.abs(i.value)), 1);
+  return items.map((i) => `<div class="bar" data-tip="${esc(i.tip || i.label + ': ' + fmt(i.value))}"><b>${esc(i.label)}</b>
+    <div class="track"><div class="fill" style="--w:${(Math.abs(i.value) / max) * 100}%;--k:${i.value >= 0 ? 'var(--good)' : 'var(--crit)'}"></div></div>
+    <span class="${cls(i.value)}">${fmt(i.value)}</span></div>`).join('') || '<p class="muted">Chưa có dữ liệu</p>';
+}
+
+const newsItem = (n) => `<li>${n.code ? `<span class="soft">${esc(n.code)}</span>` : '<span class="soft">Thị trường</span>'}<span class="muted">${dmy(n.date)}</span><br>
+  <a href="${safeUrl(n.url)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a></li>`;
+
+// ---------- Các màn hình ----------
+function viewHome() {
+  const all = rows(), rep = state.report;
+  const priced = all.filter((x) => x.gain != null);
+  const value = sum(all, (x) => x.value), cost = sum(priced, (x) => x.cost);
+  const gain = sum(priced, (x) => x.gain), today = sum(priced, (x) => x.today);
+  const byGain = [...priced].sort((a, b) => b.gain - a.gain);
+  const gbar = (x) => ({ label: x.code, value: x.gain, tip: `${x.code}: ${vnd(x.gain)} đ (${pctOr(x.pnl)})` });
+  const acts = ACTIONS.map((a) => [a, all.filter((x) => x.act === a).length]).filter((a) => a[1]);
+  const top = [...all].sort((a, b) => b.value - a.value);
+  const top5 = value ? (sum(top.slice(0, 5), (x) => x.value) / value) * 100 : 0;
+  return `<div class="kpis">
+    ${kpi(rep ? 'Giá trị danh mục' : 'Giá trị (theo giá vốn)', short(value), vnd(value) + ' đ', 'var(--c1)')}
+    ${kpi('Lãi/lỗ tạm tính', rep ? short(gain) : '—', rep && cost ? pct((gain / cost) * 100) : 'chờ cập nhật giá', 'var(--c7)', cls(gain))}
+    ${kpi('Phiên gần nhất', rep ? short(today) : '—', rep && value ? pct((today / (value - today)) * 100) : '', 'var(--c3)', cls(today))}
+    ${kpi('Số mã', all.length, `Top 5 chiếm ${top5.toFixed(0)}%`, 'var(--c2)')}
+    ${kpi('VN-Index', rep?.index ? vnd(rep.index.close) : '—', rep?.index ? `${pct(rep.index.change)} · xu hướng ${rep.index.trend.toLowerCase()}` : '', 'var(--c4)', cls(rep?.index?.change))}
+  </div>
+  ${!rep ? '<section class="card">⏳ <b>Chưa có giá và khuyến nghị.</b> Xem trạng thái cập nhật ở đầu trang, rồi vào Cài đặt bấm "Cập nhật ngay".</section>' : ''}
+  ${rep ? `<section class="card"><h3>🤖 Nhận định</h3>${rep.ai ? `<p>${esc(rep.ai.market)}</p><p>${esc(rep.ai.summary)}</p><ol>${rep.ai.priorities.map((p) => `<li>${esc(p)}</li>`).join('')}</ol>`
+    : `<p class="muted">Chưa có nhận định của Claude: ${esc(rep.ai_error || 'chưa cấu hình ANTHROPIC_API_KEY')}.</p>`}</section>` : ''}
+  ${acts.length ? `<section class="card"><h3>Phân bố khuyến nghị</h3><div class="stack">${acts.map(([a, n]) => `<i style="--n:${n};--k:${ACTION_COLOR[a]}" data-tip="${a}: ${n} mã"></i>`).join('')}</div>
+    <div class="chips">${acts.map(([a, n]) => `<button class="chip" data-goto="${a}">${tag(a)} ${n} mã</button>`).join('')}</div></section>` : ''}
+  <div class="two">
+    <section class="card"><h3>Tỷ trọng theo ngành</h3>${donut(allocation(all, 'sector'))}</section>
+    <section class="card"><h3>Tỷ trọng theo mã</h3>${donut(allocation(all, 'code'))}</section>
+    ${rep ? `<section class="card"><h3>🚀 Lãi nhiều nhất</h3>${bars(byGain.filter((x) => x.gain > 0).slice(0, 8).map(gbar), short)}</section>
+    <section class="card"><h3>🔻 Lỗ nhiều nhất</h3>${bars(byGain.filter((x) => x.gain < 0).reverse().slice(0, 8).map(gbar), short)}</section>` : ''}
+  </div>`;
+}
 
 function viewRec() {
-  const rep = state.report;
-  if (!rep) return '<p class="card">Chưa có báo cáo. Nạp file Excel ở mục Cài đặt, sau đó bấm "Cập nhật ngay".</p>';
-  const list = rows().filter((x) => x.price).map((x) => ({ ...x, act: x.ai?.action || x.rule?.action }))
-    .sort((a, b) => rank(a.act) - rank(b.act) || b.value - a.value);
-  const ai = rep.ai;
-  return `<p class="muted">Dữ liệu lúc ${esc(rep.generated)}</p>
-  <section class="card"><h3>VN-Index ${esc(rep.index?.close ?? '?')} <span class="${cls(rep.index?.change)}">${rep.index ? pct(rep.index.change) : ''}</span> · ${esc(rep.index?.trend ?? '')}</h3>
-  ${ai ? `<p>${esc(ai.market)}</p><p>${esc(ai.summary)}</p><ul>${ai.priorities.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>`
-    : `<p class="muted">Chưa có nhận định của Claude: ${esc(rep.ai_error || 'chưa cấu hình ANTHROPIC_API_KEY')}. Bên dưới là khuyến nghị theo quy tắc.</p>`}</section>
-  ${list.map((x) => `<section class="card">
-    <div class="line"><b>${esc(x.code)}</b><span class="tag ${actionClass(x.act)}">${esc(x.act)}</span></div>
-    <div class="line"><span>${vnd(x.price)} <span class="${cls(x.change)}">${pct(x.change)}</span></span>
-      <span>Lãi/lỗ <b class="${cls(x.pnl)}">${x.pnl == null ? '—' : pct(x.pnl)}</b></span></div>
-    ${x.ai ? `<p>${esc(x.ai.reason)}</p><p class="muted">Rủi ro: ${esc(x.ai.risk)}</p><p class="muted">${esc(x.ai.levels)}</p>` : ''}
-    <details><summary>Tín hiệu kỹ thuật · ${esc(x.trend)}${x.ai && x.rule ? ' · quy tắc: ' + esc(x.rule.action) : ''}</summary>
-      <ul>${(x.rule?.reasons || []).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>${spark(x.spark)}</details>
-  </section>`).join('')}
-  <p class="muted">Khuyến nghị do máy tạo, chỉ để tham khảo. Bạn tự quyết định và chịu rủi ro khi giao dịch.</p>`;
+  const list = filtered().filter((x) => x.act);
+  if (!state.report) return '<section class="card">Chưa có báo cáo. Vào Cài đặt bấm "Cập nhật ngay".</section>';
+  return `${stockFilters(false)}<p class="muted count">${list.length} mã</p><div class="grid">
+  ${list.map((x) => `<section class="card rec" style="--k:${ACTION_COLOR[x.act]}">
+    <div class="line"><span class="code">${esc(x.code)}</span>${tag(x.act)}</div>
+    <div><span class="soft">${esc(x.floor || '?')}</span><span class="soft">${esc(x.sector)}</span></div>
+    <div class="line"><span><b>${vnd(x.price)}</b> <span class="${cls(x.change)}">${pct(x.change)}</span></span>
+      <span>Lãi/lỗ <b class="${cls(x.pnl)}">${pctOr(x.pnl)}</b></span></div>
+    ${spark(x.spark)}
+    ${x.ai ? `<p>${esc(x.ai.reason)}</p><p class="muted">⚠️ ${esc(x.ai.risk)}</p><p class="muted">🎯 ${esc(x.ai.levels)}</p>` : `<p>${esc(x.rule.reasons[0] || '')}</p>`}
+    <details><summary class="muted">Tất cả tín hiệu${x.ai ? ' · quy tắc: ' + esc(x.rule.action) : ''}</summary><ul>${x.rule.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>
+  </section>`).join('')}</div>
+  <p class="muted">Khuyến nghị do máy tạo, chỉ để tham khảo.</p>`;
 }
 
+const th = (key, label) => `<th data-sort="${key}" class="${state.f.sort === key ? 'on' : ''}">${label}${state.f.sort === key ? (state.f.dir < 0 ? ' ▼' : ' ▲') : ''}</th>`;
+
 function viewHold() {
-  const list = rows().sort((a, b) => b.value - a.value);
-  const value = list.reduce((a, x) => a + x.value, 0);
-  const cost = list.filter((x) => x.price).reduce((a, x) => a + x.cost, 0);
-  return `<section class="card"><div class="line"><span>Giá trị</span><b>${vnd(value)}</b></div>
-    <div class="line"><span>Vốn</span><b>${vnd(cost)}</b></div>
-    <div class="line"><span>Lãi/lỗ tạm tính</span><b class="${cls(value - cost)}">${vnd(value - cost)}${cost ? ' (' + pct(((value - cost) / cost) * 100) + ')' : ''}</b></div></section>
-  <p class="muted">Chạm vào một mã để sửa số lượng/giá vốn cho khớp với tài khoản.</p>
-  <table><tr><th>Mã</th><th>SL / Vốn</th><th>Giá</th><th>Lãi/lỗ</th></tr>
-  ${list.map((x) => `<tr data-edit="${esc(x.code)}"><td><b>${esc(x.code)}</b><br><span class="muted">${value ? ((x.value / value) * 100).toFixed(1) + '%' : ''}</span></td>
-    <td>${vnd(x.qty)}<br><span class="muted">${vnd(x.avg)}</span></td>
-    <td>${x.price ? vnd(x.price) : 'không có giá'}<br><span class="${cls(x.change)}">${x.price ? pct(x.change) : ''}</span></td>
-    <td class="${cls(x.pnl)}">${x.pnl == null ? '—' : pct(x.pnl)}<br><span>${x.price ? short(x.value - x.cost) : ''}</span></td></tr>`).join('')}</table>`;
+  const list = filtered();
+  const value = sum(list, (x) => x.value), gain = sum(list, (x) => x.gain), cost = sum(list.filter((x) => x.gain != null), (x) => x.cost);
+  return `${stockFilters(false)}
+  <div class="kpis">${kpi('Giá trị đang lọc', short(value), `${list.length} mã`, 'var(--c1)')}
+    ${kpi('Vốn', short(sum(list, (x) => x.cost)), '', 'var(--c2)')}
+    ${kpi('Lãi/lỗ', state.report ? short(gain) : '—', cost && state.report ? pct((gain / cost) * 100) : '', 'var(--c7)', cls(gain))}</div>
+  <p class="muted count">Chạm một dòng để sửa số lượng, giá vốn. Chạm tiêu đề cột để sắp xếp.</p>
+  <section class="card scroll"><table><tr>${th('code', 'Mã')}<th>SL</th><th>Giá vốn</th><th>Giá</th>${th('change', 'Hôm nay')}${th('value', 'Giá trị')}<th>Tỷ trọng</th>${th('pnl', '% Lãi/lỗ')}<th>Lãi/lỗ</th>${th('act', 'Khuyến nghị')}</tr>
+  ${list.map((x) => `<tr data-edit="${esc(x.code)}"><td><b>${esc(x.code)}</b><br><span class="muted">${esc(x.floor || '')}</span></td>
+    <td>${vnd(x.qty)}</td><td>${vnd(x.avg)}</td><td>${x.price ? vnd(x.price) : '—'}</td><td class="${cls(x.change)}">${pctOr(x.change)}</td>
+    <td>${short(x.value)}</td><td>${x.weight.toFixed(1)}%</td><td class="${cls(x.pnl)}">${pctOr(x.pnl)}</td>
+    <td class="${cls(x.gain)}">${x.gain == null ? '—' : short(x.gain)}</td><td>${tag(x.act)}</td></tr>`).join('')}</table></section>`;
+}
+
+function viewSignal() {
+  if (!state.report) return '<section class="card">Chưa có dữ liệu giá.</section>';
+  const list = filtered().filter((x) => x.price);
+  const gap = (x, ma) => (ma ? (x.price / ma - 1) * 100 : null);
+  const cell = (n) => `<td class="${cls(n)}">${pctOr(n)}</td>`;
+  return `${stockFilters(true)}<p class="muted count">${list.length} mã</p>
+  <section class="card scroll"><table><tr>${th('code', 'Mã')}${th('change', 'Hôm nay')}<th>Xu hướng</th>${th('rsi', 'RSI')}<th>So MA20</th><th>So MA50</th><th>So MA200</th><th>So đỉnh 3 tháng</th><th>KL / TB20</th><th>60 phiên</th></tr>
+  ${list.map((x) => `<tr><td><b>${esc(x.code)}</b><br><span class="muted">${vnd(x.price)}</span></td>${cell(x.change)}
+    <td class="${x.trend === 'Tăng' ? 'up' : x.trend === 'Giảm' ? 'down' : ''}">${x.trend === 'Tăng' ? '▲' : x.trend === 'Giảm' ? '▼' : '▶'} ${esc(x.trend)}</td>
+    <td>${x.rsi ?? '—'}</td>${cell(gap(x, x.ma20))}${cell(gap(x, x.ma50))}${cell(gap(x, x.ma200))}${cell(gap(x, x.high60))}
+    <td>${x.vol_ratio != null ? x.vol_ratio.toFixed(1) + '×' : '—'}</td><td style="min-width:110px">${spark(x.spark)}</td></tr>`).join('')}</table></section>`;
+}
+
+function viewEvents() {
+  const f = state.f, today = new Date().toLocaleDateString('sv');
+  const all = rows().flatMap((x) => (x.events || []).map((e) => ({ ...e, code: x.code })));
+  const list = all.filter((e) => (!f.q || e.code.includes(f.q.toUpperCase())) && (!f.kind || e.type === f.kind)
+    && (!f.when || (f.when === 'next') === (e.date >= today))).sort((a, b) => b.date.localeCompare(a.date));
+  return `<section class="card filters">${search('🔍 Tìm mã')}${select('kind', 'Mọi loại quyền', uniq(all.map((e) => e.type)))}
+    ${select('when', 'Mọi thời điểm', [['next', 'Sắp diễn ra'], ['past', 'Đã qua (45 ngày)']])}<button data-reset="1">Xoá lọc</button></section>
+  <section class="card scroll"><table><tr><th>Mã</th><th>Ngày GDKHQ</th><th>Loại</th><th>Nội dung</th></tr>
+  ${list.map((e) => `<tr><td><b>${esc(e.code)}</b></td><td>${dmy(e.date)}${e.date >= today ? '<br><span class="tag" style="--k:var(--c1)">sắp tới</span>' : ''}</td><td>${esc(e.type)}</td>
+    <td class="left">${esc(e.note)}${e.expect ? `<br><b class="up">${esc(e.expect)}</b>` : ''}</td></tr>`).join('') || '<tr><td colspan="4">Không có sự kiện phù hợp</td></tr>'}</table></section>`;
 }
 
 function viewNews() {
-  const list = rows();
-  const events = list.flatMap((x) => (x.events || []).map((e) => ({ ...e, code: x.code }))).sort((a, b) => a.date.localeCompare(b.date));
-  const news = list.flatMap((x) => (x.news || []).map((n) => ({ ...n, code: x.code }))).sort((a, b) => b.date.localeCompare(a.date));
-  const market = state.report?.market_news || [];
-  const item = (n) => `<li><span class="muted">${dmy(n.date)}</span> ${n.code ? `<b>${esc(n.code)}</b> ` : ''}<a href="${safeUrl(n.url)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a></li>`;
-  return `<section class="card"><h3>Quyền (ngày GDKHQ)</h3><ul>${events.map((e) => `<li><b>${esc(e.code)}</b> ${dmy(e.date)} · ${esc(e.type)}: ${esc(e.note)}${e.expect ? ` <b>${esc(e.expect)}</b>` : ''}</li>`).join('') || '<li>Không có</li>'}</ul></section>
-  <section class="card"><h3>Tin doanh nghiệp (7 ngày)</h3><ul>${news.slice(0, 80).map(item).join('') || '<li>Không có</li>'}</ul></section>
-  <section class="card"><h3>Tin thị trường</h3><ul>${market.map(item).join('') || '<li>Không có</li>'}</ul></section>`;
+  const f = state.f;
+  const company = rows().flatMap((x) => (x.news || []).map((n) => ({ ...n, code: x.code, sector: x.sector })));
+  const all = [...company, ...(state.report?.market_news || [])].sort((a, b) => b.date.localeCompare(a.date));
+  const q = f.q.toLowerCase();
+  const list = all.filter((n) => (!q || (n.code || '').toLowerCase() === q || n.title.toLowerCase().includes(q))
+    && (!f.sector || n.sector === f.sector) && (!f.scope || (f.scope === 'company') === !!n.code));
+  return `<section class="card filters">${search('🔍 Mã hoặc từ khoá')}${select('scope', 'Tất cả nguồn', [['company', 'Tin doanh nghiệp'], ['market', 'Tin thị trường']])}
+    ${select('sector', 'Mọi ngành', uniq(company.map((n) => n.sector)))}<button data-reset="1">Xoá lọc</button></section>
+  <p class="muted count">${list.length} tin</p><section class="card"><ul class="feed">${list.slice(0, 150).map(newsItem).join('') || '<li>Không có tin phù hợp</li>'}</ul></section>`;
 }
 
+const allTrades = () => [...state.portfolio.trades, ...state.portfolio.manual.map((t) => ({ ...t, manual: true }))];
+const years = (list) => uniq(list.map((t) => t.date?.slice(0, 4))).reverse();
+
 function viewLog() {
-  const p = state.portfolio;
-  const all = [...p.trades, ...p.manual.map((t) => ({ ...t, manual: true }))];
-  const years = {};
-  for (const t of all) if (t.pl != null && t.date) years[t.date.slice(0, 4)] = (years[t.date.slice(0, 4)] || 0) + t.pl;
-  const f = state.filter;
-  const list = all.filter((t) => !f || t.code.includes(f)).sort((a, b) => (b.date || '').localeCompare(a.date || '')).slice(0, 200);
-  return `<form id="add" class="card"><h3>Ghi giao dịch mới</h3>
-    <div class="grid"><select name="side"><option value="buy">Mua</option><option value="sell">Bán</option></select>
+  const f = state.f, all = allTrades();
+  const list = all.filter((t) => (!f.q || t.code.includes(f.q.toUpperCase())) && (!f.side || t.side === f.side)
+    && (!f.year || t.date?.startsWith(f.year))).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  return `<details class="card"><summary><b>➕ Ghi giao dịch mới</b></summary><form id="add" style="margin-top:10px">
+    <div class="formgrid"><select name="side">${option('buy', 'Mua')}${option('sell', 'Bán')}</select>
     <input name="code" placeholder="Mã" maxlength="3" required pattern="[A-Za-z0-9]{3}">
     <input name="date" type="date" required value="${new Date().toLocaleDateString('sv')}">
     <input name="qty" type="number" min="1" placeholder="Số lượng" required>
     <input name="price" type="number" min="0" placeholder="Giá (đồng)" required>
-    <input name="fee" type="number" min="0" placeholder="Phí + thuế"></div>
-    <input name="note" placeholder="Lý do mua/bán, bài học…"><button>Lưu</button></form>
-  <section class="card"><h3>Lãi/lỗ đã chốt theo năm (cột "Lời lãi")</h3>${Object.keys(years).sort().reverse().map((y) => `<div class="line"><span>${y}</span><b class="${cls(years[y])}">${vnd(years[y])}</b></div>`).join('')}</section>
-  <input id="filter" placeholder="Lọc theo mã" value="${esc(f)}">
-  <table><tr><th>Ngày</th><th>Lệnh</th><th>SL × Giá</th><th>Lãi/lỗ</th></tr>
-  ${list.map((t) => `<tr><td>${dmy(t.date)}</td><td><b>${esc(t.code)}</b><br><span class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? 'Mua' : 'Bán'}</span></td>
-    <td>${vnd(t.qty)} × ${vnd(t.price)}${t.note ? `<br><span class="muted">${esc(t.note)}</span>` : ''}${t.manual ? `<br><button class="link" data-del="${t.row}">Xoá</button>` : ''}</td>
-    <td class="${cls(t.pl)}">${t.pl != null ? short(t.pl) : ''}</td></tr>`).join('')}</table>`;
+    <input name="fee" type="number" min="0" placeholder="Phí + thuế">
+    <input name="note" placeholder="Lý do mua/bán, bài học…"></div><button class="primary">Lưu giao dịch</button></form></details>
+  <section class="card filters">${search('🔍 Tìm mã')}${select('side', 'Mua và bán', [['buy', 'Chỉ mua'], ['sell', 'Chỉ bán']])}
+    ${select('year', 'Mọi năm', years(all))}<button data-reset="1">Xoá lọc</button></section>
+  <div class="kpis">${kpi('Số lệnh', vnd(list.length), '', 'var(--c1)')}
+    ${kpi('Tổng mua', short(sum(list.filter((t) => t.side === 'buy'), (t) => t.qty * t.price)), '', 'var(--c3)')}
+    ${kpi('Tổng bán', short(sum(list.filter((t) => t.side === 'sell'), (t) => t.qty * t.price)), '', 'var(--c2)')}</div>
+  <section class="card scroll"><table><tr><th>Ngày</th><th>Mã</th><th>Lệnh</th><th>Số lượng</th><th>Giá</th><th>Phí + thuế</th><th>Lãi/lỗ</th><th>Ghi chú</th></tr>
+  ${list.slice(0, f.limit).map((t) => `<tr><td>${dmy(t.date)}</td><td><b>${esc(t.code)}</b></td>
+    <td><span class="tag" style="--k:${t.side === 'buy' ? 'var(--c1)' : 'var(--c2)'}">${t.side === 'buy' ? 'MUA' : 'BÁN'}</span></td>
+    <td>${vnd(t.qty)}</td><td>${vnd(t.price)}</td><td>${vnd(t.fee || 0)}</td><td class="${cls(t.pl)}">${t.pl != null ? short(t.pl) : ''}</td>
+    <td class="left">${esc(t.note || '')}${t.manual ? ` <button class="link" data-del="${t.row}">Xoá</button>` : ''}</td></tr>`).join('')}</table></section>
+  ${list.length > f.limit ? '<button data-more="1">Xem thêm</button>' : ''}`;
+}
+
+function viewPerf() {
+  const f = state.f;
+  const done = allTrades().filter((t) => t.pl != null && t.date);
+  const list = done.filter((t) => !f.year || t.date.startsWith(f.year));
+  const byCode = {}, byYear = {};
+  for (const t of list) byCode[t.code] = (byCode[t.code] || 0) + t.pl;
+  for (const t of done) byYear[t.date.slice(0, 4)] = (byYear[t.date.slice(0, 4)] || 0) + t.pl;
+  const ranked = Object.entries(byCode).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value);
+  const wins = list.filter((t) => t.pl > 0);
+  return `<section class="card filters">${select('year', 'Mọi năm', years(done))}<button data-reset="1">Xoá lọc</button></section>
+  <div class="kpis">${kpi('Lãi/lỗ đã chốt', short(sum(list, (t) => t.pl)), '', 'var(--c7)', cls(sum(list, (t) => t.pl)))}
+    ${kpi('Tỷ lệ lệnh bán có lãi', list.length ? ((wins.length / list.length) * 100).toFixed(0) + '%' : '—', `${wins.length}/${list.length} lệnh`, 'var(--c3)')}
+    ${kpi('Tổng lãi', short(sum(wins, (t) => t.pl)), '', 'var(--c6)', 'up')}
+    ${kpi('Tổng lỗ', short(sum(list.filter((t) => t.pl < 0), (t) => t.pl)), '', 'var(--c2)', 'down')}</div>
+  <div class="two"><section class="card"><h3>Theo năm</h3>${bars(Object.keys(byYear).sort().map((y) => ({ label: y, value: byYear[y] })), short)}</section>
+    <section class="card"><h3>Mã lãi nhiều nhất</h3>${bars(ranked.filter((r) => r.value > 0).slice(0, 10), short)}</section>
+    <section class="card"><h3>Mã lỗ nhiều nhất</h3>${bars(ranked.filter((r) => r.value < 0).reverse().slice(0, 10), short)}</section></div>
+  <p class="muted">Lấy theo cột "Lời lãi" trong file Excel; lệnh ghi trong app chưa tính vào đây.</p>`;
 }
 
 function viewSet() {
   const p = state.portfolio;
-  return `<section class="card"><h3>1. Nạp file Excel</h3><p>${p.trades.length} giao dịch, ${p.holdings.length} mã đang giữ.</p>
+  return `<div class="two"><section class="card"><h3>1. Nạp file Excel</h3><p>${p.trades.length} giao dịch, ${p.holdings.length} mã đang giữ.</p>
     <input id="file" type="file" accept=".xlsx"></section>
-  <section class="card"><h3>2. Kết nối GitHub</h3>
+  <section class="card stackform"><h3>2. Kết nối GitHub</h3>
     <input id="repo" placeholder="tên-tài-khoản/tên-repo" value="${esc(cfg.repo || '')}">
     <input id="token" type="password" placeholder="Fine-grained token (Contents + Actions: Read and write)" value="${esc(cfg.token || '')}">
-    <button id="savecfg">Lưu kết nối</button> <button id="run">Cập nhật ngay</button></section>
+    <button id="savecfg">Lưu kết nối</button><button id="run" class="primary">Cập nhật ngay</button></section></div>
   <section class="card"><h3>Dữ liệu cần kiểm tra</h3><ul>${p.issues.map((i) => `<li>${esc(i)}</li>`).join('') || '<li>Không có</li>'}</ul></section>
   <section class="card"><button id="logout">Khoá app và quên mật khẩu, token trên máy này</button></section>`;
 }
 
+const VIEWS = { home: viewHome, rec: viewRec, hold: viewHold, signal: viewSignal, events: viewEvents, news: viewNews, log: viewLog, perf: viewPerf, set: viewSet };
+
+function header() {
+  const run = state.run, rep = state.report;
+  let status = '';
+  if (run) {
+    const at = new Date(run.created_at).toLocaleString('vi-VN');
+    status = run.status !== 'completed' ? `<span class="pill">⏳ Đang cập nhật…</span>`
+      : run.conclusion === 'success' ? `<span class="pill">✅ Cập nhật thành công ${at}</span>`
+      : `<span class="pill bad">❌ Lần cập nhật ${at} bị lỗi</span>`;
+  }
+  $('#title').textContent = TITLES[state.tab];
+  $('#sub').innerHTML = `<span class="pill">${rep ? 'Giá lúc ' + esc(rep.generated) : 'Chưa có dữ liệu giá'}</span>${status}`;
+}
+
 function render() {
-  $('#view').innerHTML = { rec: viewRec, hold: viewHold, news: viewNews, log: viewLog, set: viewSet }[state.tab]();
+  header();
+  // Giữ vị trí con trỏ trong ô tìm kiếm khi vẽ lại.
+  const typing = document.activeElement?.dataset?.f === 'q';
+  $('#view').innerHTML = VIEWS[state.tab]();
+  if (typing) {
+    const el = $('[data-f="q"]');
+    el?.focus();
+    el?.setSelectionRange(el.value.length, el.value.length);
+  }
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === state.tab));
 }
 
+function go(tab, preset = {}) {
+  state.tab = tab;
+  state.f = { ...noFilter(), ...preset };
+  render();
+  window.scrollTo(0, 0);
+}
+
+// ---------- Sự kiện ----------
 async function attempt(fn) {
   try { await fn(); } catch (e) { msg(e.message, true); }
 }
 
 document.addEventListener('click', (ev) => attempt(async () => {
-  const t = ev.target;
-  const p = state.portfolio;
-  if (t.dataset.tab) { state.tab = t.dataset.tab; render(); return; }
-  const edit = t.closest('[data-edit]');
-  if (edit) {
-    const code = edit.dataset.edit;
-    const h = p.holdings.find((x) => x.code === code);
-    const q = prompt(`${code}: số lượng thực tế (0 = đã bán hết, để trống = tính lại từ nhật ký)`, h.qty);
+  if (ev.target.closest('#msg')) return msg('');
+  const t = ev.target.closest('[data-tab],[data-goto],[data-reset],[data-quick],[data-sort],[data-more],[data-edit],[data-del],button');
+  if (!t) return;
+  const p = state.portfolio, f = state.f, d = t.dataset;
+  if (d.tab) return go(d.tab);
+  if (d.goto) return go('rec', { action: d.goto });
+  if (d.reset) { state.f = noFilter(); return render(); }
+  if (d.quick) { f.quick = f.quick === d.quick ? '' : d.quick; return render(); }
+  if (d.sort) { f.dir = f.sort === d.sort ? -f.dir : -1; f.sort = d.sort; return render(); }
+  if (d.more) { f.limit += 200; return render(); }
+  if (d.edit) {
+    const h = p.holdings.find((x) => x.code === d.edit);
+    const q = prompt(`${d.edit}: số lượng thực tế (0 = đã bán hết, để trống = tính lại từ nhật ký)`, h.qty);
     if (q === null) return;
-    if (q.trim() === '') delete p.overrides[code];
+    if (q.trim() === '') delete p.overrides[d.edit];
     else {
-      const c = prompt(`${code}: giá vốn bình quân (đồng/cp)`, h.avg);
+      const c = prompt(`${d.edit}: giá vốn bình quân (đồng/cp)`, h.avg);
       if (c === null) return;
-      p.overrides[code] = { qty: num(q), cost: num(c) };
+      p.overrides[d.edit] = { qty: num(q), cost: num(c) };
     }
-    await savePortfolio(); render();
+    await savePortfolio(); return render();
   }
-  if (t.dataset.del) {
-    p.manual = p.manual.filter((x) => String(x.row) !== t.dataset.del);
-    await savePortfolio(); render();
+  if (d.del) {
+    p.manual = p.manual.filter((x) => String(x.row) !== d.del);
+    await savePortfolio(); return render();
   }
   if (t.id === 'savecfg') {
     cfg.repo = $('#repo').value.trim(); cfg.token = $('#token').value.trim(); saveCfg();
@@ -231,7 +448,8 @@ document.addEventListener('click', (ev) => attempt(async () => {
     if (!p.trades.length && !p.manual.length && remote) { await load(); msg('Đã tải danh mục từ GitHub.'); }
     else if (p.trades.length || p.manual.length) await savePortfolio();
     else msg('Đã lưu kết nối.');
-    render();
+    await loadRun();
+    return render();
   }
   if (t.id === 'run') {
     if (!cfg.token) throw new Error('Máy này chưa có token: dán token vào ô phía trên rồi bấm "Lưu kết nối".');
@@ -242,13 +460,17 @@ document.addEventListener('click', (ev) => attempt(async () => {
   if (t.id === 'logout') { localStorage.clear(); location.reload(); }
 }));
 
+const setFilter = (el) => { state.f[el.dataset.f] = el.value; if (el.dataset.f === 'sort') state.f.dir = -1; render(); };
+
+document.addEventListener('input', (ev) => { if (ev.target.dataset.f === 'q') setFilter(ev.target); });
+
 document.addEventListener('change', (ev) => attempt(async () => {
-  if (ev.target.id === 'file' && ev.target.files[0]) {
+  const el = ev.target;
+  if (el.id === 'file' && el.files[0]) {
     msg('Đang đọc file…');
-    state.portfolio.trades = parseTrades(await readXlsx(await ev.target.files[0].arrayBuffer()));
+    state.portfolio.trades = parseTrades(await readXlsx(await el.files[0].arrayBuffer()));
     await savePortfolio(); render();
-  }
-  if (ev.target.id === 'filter') { state.filter = ev.target.value.trim().toUpperCase(); render(); }
+  } else if (el.dataset.f && el.dataset.f !== 'q') setFilter(el);
 }));
 
 document.addEventListener('submit', (ev) => {
@@ -264,6 +486,16 @@ document.addEventListener('submit', (ev) => {
       qty: num(f.qty), price: num(f.price), fee: num(f.fee), note: f.note });
     await savePortfolio(); render();
   });
+});
+
+// Chú giải khi rê chuột hoặc chạm vào biểu đồ.
+document.addEventListener('pointermove', (ev) => {
+  const t = ev.target.closest?.('[data-tip]'), tip = $('#tip');
+  tip.hidden = !t;
+  if (!t) return;
+  tip.textContent = t.dataset.tip;
+  tip.style.left = Math.min(ev.clientX + 12, innerWidth - 250) + 'px';
+  tip.style.top = ev.clientY + 14 + 'px';
 });
 
 if (localStorage.getItem('pass')) unlock(localStorage.getItem('pass'));
