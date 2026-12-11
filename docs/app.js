@@ -370,6 +370,10 @@ function viewSet() {
     <input id="repo" placeholder="tên-tài-khoản/tên-repo" value="${esc(cfg.repo || '')}">
     <input id="token" type="password" placeholder="Fine-grained token (Contents + Actions: Read and write)" value="${esc(cfg.token || '')}">
     <button id="savecfg">Lưu kết nối</button><button id="run" class="primary">Cập nhật ngay</button></section></div>
+  <section class="card"><h3>🔑 GitHub báo sai mật khẩu?</h3>
+    <ol><li><button id="copypass">Sao chép mật khẩu đang dùng</button></li>
+    <li>Mở <a href="https://github.com/${esc(cfg.repo || '')}/settings/secrets/actions" target="_blank" rel="noopener noreferrer">trang secrets</a>, bấm cây bút cạnh APP_PASSPHRASE, dán (Ctrl+V), bấm Update secret.</li>
+    <li>Quay lại đây bấm <b>Cập nhật ngay</b>.</li></ol></section>
   <section class="card"><h3>Dữ liệu cần kiểm tra</h3><ul>${p.issues.map((i) => `<li>${esc(i)}</li>`).join('') || '<li>Không có</li>'}</ul></section>
   <section class="card"><button id="logout">Khoá app và quên mật khẩu, token trên máy này</button></section>`;
 }
@@ -453,11 +457,17 @@ document.addEventListener('click', (ev) => attempt(async () => {
   }
   if (t.id === 'run') {
     if (!cfg.token) throw new Error('Máy này chưa có token: dán token vào ô phía trên rồi bấm "Lưu kết nối".');
-    const r = await gh('actions/workflows/daily.yml/dispatches', { method: 'POST', body: JSON.stringify({ ref: 'main' }) });
+    // Ghi lại danh mục bằng đúng mật khẩu đang dùng trước khi chạy.
+    if (p.trades.length || p.manual.length) await savePortfolio();
+    const r = await gh('actions/workflows/daily.yml/dispatches',{ method: 'POST', body: JSON.stringify({ ref: 'main' }) });
     if (!r.ok) throw new Error('Không gọi được workflow: HTTP ' + r.status);
     msg('Đã yêu cầu cập nhật. Mở lại app sau vài phút.');
   }
-  if (t.id === 'logout') { localStorage.clear(); location.reload(); }
+  if (t.id === 'copypass') {
+    await navigator.clipboard.writeText(state.pass);
+    msg('Đã sao chép. Dán ngay vào APP_PASSPHRASE trên GitHub.');
+  }
+  if (t.id === 'logout'){ localStorage.clear(); location.reload(); }
 }));
 
 const setFilter = (el) => { state.f[el.dataset.f] = el.value; if (el.dataset.f === 'sort') state.f.dir = -1; render(); };
