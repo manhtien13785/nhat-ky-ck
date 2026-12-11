@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DATA = Path(__file__).resolve().parent.parent / "data"
@@ -274,7 +275,17 @@ def main():
     if not source.exists():
         print("Chưa có danh mục (data/portfolio.enc). Nạp file Excel trong app trước.")
         return
-    holdings = decrypt(source.read_text(), password)["holdings"]
+    # Secret dán trên web hay bị thừa dấu cách hoặc xuống dòng.
+    for candidate in dict.fromkeys([password, password.strip()]):
+        try:
+            holdings = decrypt(source.read_text(), candidate)["holdings"]
+            password = candidate
+            break
+        except InvalidTag:
+            pass
+    else:
+        sys.exit("SAI MẬT KHẨU: secret APP_PASSPHRASE khác mật khẩu đã dùng trong app. "
+                 "Sửa secret cho khớp rồi chạy lại.")
     codes = [h["code"] for h in holdings]
     with ThreadPoolExecutor(6) as pool:
         prices = dict(zip(codes, pool.map(history, codes)))
