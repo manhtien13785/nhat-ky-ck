@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -29,6 +30,7 @@ RSS = [
     "https://vietstock.vn/761/kinh-te/vi-mo.rss",
 ]
 ACTIONS = ["MUA THÊM", "GIỮ", "THEO DÕI", "CHỐT LỜI MỘT PHẦN", "GIẢM TỶ TRỌNG", "CẮT LỖ", "BÁN"]
+WATCH_ACTIONS = ["MUA", "CHỜ MUA", "THEO DÕI", "TRÁNH"]
 
 
 # ---------- mã hoá ----------
@@ -145,6 +147,11 @@ def market_news():
 
 
 # ---------- chỉ báo ----------
+def vn(x):
+    """Số kiểu Việt Nam: 12.345."""
+    return f"{x:,.0f}".replace(",", ".")
+
+
 def sma(a, n):
     return sum(a[-n:]) / n if len(a) >= n else None
 
@@ -188,7 +195,7 @@ def analyze(h, scale):
         reasons.append(text)
 
     if ma50:
-        add(1 if price > ma50 else -1, f"Giá {'trên' if price > ma50 else 'dưới'} MA50 ({ma50:,.0f})")
+        add(1 if price > ma50 else -1, f"Giá {'trên' if price > ma50 else 'dưới'} MA50 ({vn(ma50)})")
         add(1 if ma20 > ma50 else -1, f"MA20 {'trên' if ma20 > ma50 else 'dưới'} MA50")
     if ma200:
         add(1 if ma50 > ma200 else -1, f"Xu hướng dài hạn {'tăng' if ma50 > ma200 else 'giảm'} (MA50 so MA200)")
@@ -204,7 +211,7 @@ def analyze(h, scale):
     return {
         "price": round(price), "change": round(change, 2), "trend": trend, "score": score, "reasons": reasons,
         "ma20": ma20 and round(ma20), "ma50": ma50 and round(ma50), "ma200": ma200 and round(ma200),
-        "rsi": r and round(r), "vol20": round(vol20), "vol_ratio": round(v[-1] / vol20, 2) if vol20 else None, "high60": round(high60), "breakout": price > high20,
+        "rsi": r and round(r), "vol20": round(vol20), "high20": round(high20), "vol_ratio": round(v[-1] / vol20, 2) if vol20 else None, "high60": round(high60), "breakout": price > high20,
         "low20": round(min(x * scale for x in h["l"][-20:])),
         "spark": [round(x) for x in c[-60:]],
         "last_date": datetime.fromtimestamp(h["t"][-1], timezone.utc).date().isoformat(),
@@ -236,6 +243,41 @@ def rule(a, avg, market_trend):
     return {"action": action, "reasons": reasons}
 
 
+def watch_rule(a, target, market_trend):
+    """Khuyến nghị mua mới cho mã đang theo dõi, kỳ nắm giữ 1-6 tháng."""
+    price, ma20 = a["price"], a["ma20"]
+    entry = None
+    if (NOW.date() - datetime.fromisoformat(a["last_date"]).date()).days > 10:
+        action, why = "TRÁNH", f"Không giao dịch từ {a['last_date']} (có thể bị đình chỉ/huỷ niêm yết)"
+    elif a["trend"] == "Giảm":
+        action, why = "TRÁNH", "Đang trong xu hướng giảm, chưa nên mua"
+    elif a["trend"] == "Tăng" and ma20:
+        hot = (a["rsi"] or 100) >= 70 or price > ma20 * 1.05
+        if hot or market_trend == "Giảm":
+            action = "CHỜ MUA"
+            why = "Xu hướng tăng nhưng giá đã nóng, chờ về gần MA20" if hot else "Cổ phiếu tăng nhưng thị trường chung đang giảm"
+            entry = (ma20, round(ma20 * 1.03))
+        else:
+            action, why = "MUA", "Xu hướng tăng, giá còn gần MA20"
+            entry = (min(ma20, price), price)
+    else:
+        action, why = "THEO DÕI", f"Chưa rõ xu hướng, chờ giá vượt {vn(a['high20'])} (đỉnh 20 phiên)"
+    reasons = [why, *a["reasons"]]
+    if a["vol20"] < 50_000:
+        reasons.append("Thanh khoản thấp (dưới 50.000 cp/phiên), khó mua bán khối lượng lớn")
+        if action == "MUA":
+            action, entry = "THEO DÕI", None
+            reasons.insert(0, "Thanh khoản quá thấp để mua")
+    if target and price <= target:
+        reasons.insert(1, f"Giá đã về mức bạn muốn mua ({vn(target)})")
+    levels = None
+    if entry:
+        base = entry[1]
+        levels = (f"Vùng mua {vn(entry[0])} - {vn(entry[1])} · Cắt lỗ {vn(base * 0.92)} · "
+                  f"Mục tiêu {vn(max(a['high60'], base * 1.15))}")
+    return {"action": action, "reasons": reasons, "levels": levels}
+
+
 # ---------- Claude ----------
 def ask_claude(report, holdings):
     import anthropic
@@ -247,6 +289,8 @@ def ask_claude(report, holdings):
 
     schema = obj({
         "market": text, "summary": text, "priorities": {"type": "array", "items": text},
+        "watch": {"type": "array", "items": obj({
+            "code": text, "action": {"type": "string", "enum": WATCH_ACTIONS}, "reason": text, "risk": text, "levels": text})},
         "stocks": {"type": "array", "items": obj({
             "code": text, "action": {"type": "string", "enum": ACTIONS}, "reason": text, "risk": text, "levels": text})},
     })
@@ -269,8 +313,16 @@ def ask_claude(report, holdings):
         "Trả về đủ mọi mã trong holdings. Với mỗi mã: action; reason (tối đa 2 câu, nêu tác động của tin và quyền nếu có); "
         "risk (1 câu); levels (vùng hỗ trợ, cắt lỗ, mục tiêu). Giá đã điều chỉnh sau ngày GDKHQ có thể làm lãi/lỗ trông xấu "
         "khi cổ phiếu thưởng chưa về, hãy tính đến điều đó. market: nhận định thị trường chung; summary: đánh giá danh mục "
-        "(tỷ trọng, mức độ phân tán); priorities: tối đa 5 việc nên làm trước trong phiên tới."
+        "(tỷ trọng, mức độ phân tán); priorities: tối đa 5 việc nên làm trước trong phiên tới. "
+        "watchlist là các mã nhà đầu tư đang cân nhắc mua: trả về đủ mọi mã trong mảng watch, action là một trong "
+        "MUA, CHỜ MUA, THEO DÕI, TRÁNH; levels nêu vùng mua, cắt lỗ, mục tiêu. user_note là ghi chú của nhà đầu tư."
     )
+    payload["watchlist"] = [{
+        "code": s["code"], "target_buy_price": s["target"], "user_note": s["note"], "price": s["price"],
+        "change_pct": s["change"], "trend": s["trend"], "rsi": s["rsi"], "ma20": s["ma20"], "ma50": s["ma50"],
+        "ma200": s["ma200"], "high_3m": s["high60"], "low_20d": s["low20"], "avg_volume_20d": s["vol20"],
+        "last_trade_date": s["last_date"], "rule_action": s["rule"]["action"], "events": s["events"],
+        "news": [f"{n['date']} {n['title']}" for n in s["news"]]} for s in report["watch"]]
     client = anthropic.Anthropic()
     with client.beta.messages.stream(
         model=os.environ.get("CLAUDE_MODEL") or "claude-opus-5-5",
@@ -298,7 +350,7 @@ def main():
     # Secret dán trên web hay bị thừa dấu cách hoặc xuống dòng.
     for candidate in dict.fromkeys([password, password.strip()]):
         try:
-            holdings = decrypt(source.read_text(), candidate)["holdings"]
+            portfolio = decrypt(source.read_text(), candidate)
             password = candidate
             break
         except InvalidTag:
@@ -306,7 +358,9 @@ def main():
     else:
         sys.exit("SAI MẬT KHẨU: secret APP_PASSPHRASE khác mật khẩu đã dùng trong app. "
                  "Sửa secret cho khớp rồi chạy lại.")
-    codes = [h["code"] for h in holdings]
+    holdings = portfolio["holdings"]
+    watch = [w for w in portfolio.get("watch", []) if re.fullmatch(r"[A-Z0-9]{3}", w.get("code", ""))]
+    codes = list(dict.fromkeys([h["code"] for h in holdings] + [w["code"] for w in watch]))
     with ThreadPoolExecutor(6) as pool:
         prices = dict(zip(codes, pool.map(history, codes)))
         news = dict(zip(codes, pool.map(company_news, codes)))
@@ -334,18 +388,32 @@ def main():
         if (NOW.date() - datetime.fromisoformat(a["last_date"]).date()).days > 10:
             a["rule"] = {"action": "THEO DÕI", "reasons": [f"Không giao dịch từ {a['last_date']} (có thể bị đình chỉ/huỷ niêm yết)"]}
         stocks.append({"code": code, **info.get(code, {}), **a, "events": ev, "news": news[code]})
+    watched = []
+    for w in watch:
+        code = w["code"]
+        if not prices[code]:
+            continue
+        a = analyze(prices[code], 1000)
+        a["rule"] = watch_rule(a, w.get("target"), index and index["trend"])
+        ev = [{k: v for k, v in e.items() if k != "expect"} for e in rights.get(code, [])]
+        watched.append({"code": code, **info.get(code, {}), **a, "events": ev, "news": news[code],
+                        "target": w.get("target"), "note": w.get("note", "")})
     print(f"Có giá {len(stocks)}/{len(holdings)} mã, thiếu {missing}")
+    print(f"Theo dõi: có giá {len(watched)}/{len(watch)} mã")
     if holdings and not stocks:
         sys.exit("Không tải được giá nào: giữ nguyên báo cáo cũ")
 
     report = {"generated": NOW.strftime("%H:%M %d/%m/%Y"), "index": index, "market_news": market_news(),
-              "stocks": stocks, "ai": None, "ai_error": None}
+              "stocks": stocks, "watch": watched, "ai": None, "ai_error": None}
     if os.environ.get("ANTHROPIC_API_KEY"):
         try:
             report["ai"] = ask_claude(report, holdings)
             by_code = {s["code"]: s for s in report["ai"].pop("stocks")}
             for s in stocks:
                 s["ai"] = by_code.get(s["code"])
+            by_watch = {s["code"]: s for s in report["ai"].pop("watch")}
+            for s in watched:
+                s["ai"] = by_watch.get(s["code"])
             print("Claude đã phân tích")
         except Exception as e:
             report["ai_error"] = f"{type(e).__name__}: {str(e)[:200]}"
