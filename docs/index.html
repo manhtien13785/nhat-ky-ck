@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src https://api.github.com https://raw.githubusercontent.com">
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Nhật ký chứng khoán</title>
+<link rel="manifest" href="manifest.json">
+<style>
+:root{--bg:#f1f5f9;--card:#fff;--fg:#0f172a;--mut:#64748b;--up:#15803d;--down:#dc2626;--line:#e2e8f0}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#162033;--fg:#e2e8f0;--mut:#94a3b8;--up:#4ade80;--down:#f87171;--line:#27364f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:12px 12px 90px}
+.card{background:var(--card);border-radius:12px;padding:12px;margin:0 0 10px}
+.card h3{margin:0 0 6px;font-size:15px}
+.card p{margin:6px 0}
+.card ul{margin:4px 0;padding-left:18px}
+.line{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.muted{color:var(--mut);font-size:13px}
+.up{color:var(--up)}.down{color:var(--down)}
+.tag{font-weight:700;border:1.5px solid currentColor;border-radius:99px;padding:1px 10px;font-size:12px}
+a{color:inherit}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px;width:100%;margin:4px 0;min-width:0}
+input[type=checkbox]{width:auto}
+button{cursor:pointer;font-weight:600}
+button.link{width:auto;border:0;padding:0;color:var(--down);font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
+table{width:100%;border-collapse:collapse;background:var(--card);border-radius:12px;overflow:hidden}
+td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:right;vertical-align:top}
+td:first-child,th:first-child{text-align:left}
+th{font-size:12px;color:var(--mut)}
+.spark{width:100%;height:36px}.spark polyline{fill:none;stroke:currentColor;stroke-width:1.5;vector-effect:non-scaling-stroke}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{border:0;border-radius:0;margin:0;padding:13px 2px;font-size:12px;color:var(--mut)}
+nav button.on{color:var(--fg);box-shadow:inset 0 2px 0 currentColor}
+#msg{position:sticky;top:0;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;z-index:2}
+#msg.bad{color:var(--down)}
+</style>
+</head>
+<body>
+<main>
+  <div id="msg" hidden></div>
+  <div id="lock">
+    <form id="unlock" class="card">
+      <h3>Nhật ký chứng khoán</h3>
+      <p class="muted">Nhập mật khẩu mã hoá (ít nhất 12 ký tự), trùng với secret APP_PASSPHRASE trên GitHub.</p>
+      <input id="pass" type="password" autocomplete="current-password" required>
+      <label><input id="remember" type="checkbox"> Nhớ trên máy này</label>
+      <button>Mở</button>
+    </form>
+  </div>
+  <div id="app" hidden>
+    <div id="view"></div>
+    <nav>
+      <button data-tab="rec">Khuyến nghị</button>
+      <button data-tab="hold">Danh mục</button>
+      <button data-tab="news">Tin &amp; quyền</button>
+      <button data-tab="log">Nhật ký</button>
+      <button data-tab="set">Cài đặt</button>
+    </nav>
+  </div>
+</main>
+<script src="core.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
