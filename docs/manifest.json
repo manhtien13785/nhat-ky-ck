@@ -1,0 +1,8 @@
+{
+  "name": "Nhật ký chứng khoán",
+  "short_name": "Nhật ký CK",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a"
+}
