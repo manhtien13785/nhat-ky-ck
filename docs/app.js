@@ -23,7 +23,7 @@ const QUICK = {
   volume: ['Khối lượng đột biến', (x) => x.vol_ratio >= 1.5],
 };
 
-const noFilter = () => ({ q: '', sector: '', floor: '', action: '', trend: '', pl: '', quick: '', sort: 'value', dir: -1,
+const noFilter = () => ({ q: '', sector: '', floor: '', action: '', trend: '', pl: '', quick: '', sort: 'code', dir: -1,
   side: '', year: '', kind: '', when: '', scope: '', limit: 100 });
 const state = { portfolio: null, report: null, quotes: {}, index: null, quoteAt: null, quoteError: false, run: null, tab: 'home', pass: '', f: noFilter() };
 const cfg = JSON.parse(localStorage.getItem('cfg') || '{}');
@@ -217,7 +217,7 @@ function stockFilters(quick) {
     ${select('action', 'Mọi khuyến nghị', ACTIONS)}
     ${select('trend', 'Mọi xu hướng', ['Tăng', 'Đi ngang', 'Giảm'])}
     ${select('pl', 'Lãi và lỗ', [['gain', 'Đang lãi'], ['loss', 'Đang lỗ'], ['deep', 'Lỗ trên 20%']])}
-    <select data-f="sort">${[['value', 'Xếp: giá trị'], ['pnl', 'Xếp: % lãi/lỗ'], ['change', 'Xếp: biến động hôm nay'], ['act', 'Xếp: khuyến nghị'], ['rsi', 'Xếp: RSI'], ['code', 'Xếp: mã']].map(([v, l]) => option(v, l, state.f.sort)).join('')}</select>
+    <select data-f="sort">${[['code', 'Xếp: mã A→Z'], ['value', 'Xếp: giá trị'], ['pnl', 'Xếp: % lãi/lỗ'], ['change', 'Xếp: biến động hôm nay'], ['act', 'Xếp: khuyến nghị'], ['rsi', 'Xếp: RSI']].map(([v, l]) => option(v, l, state.f.sort)).join('')}</select>
     <button data-reset="1">Xoá lọc</button>
     ${quick ? `<div class="chips">${Object.entries(QUICK).map(([k, [label]]) => `<button class="chip ${state.f.quick === k ? 'on' : ''}" data-quick="${k}">${label}</button>`).join('')}</div>` : ''}
   </section>`;
