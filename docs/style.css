@@ -92,6 +92,7 @@ tr[data-edit]{cursor:pointer}
 .bar span:last-child{text-align:right;font-variant-numeric:tabular-nums}
 .stack{display:flex;gap:2px;height:16px;margin:6px 0}
 .stack i{background:var(--k);flex:var(--n);border-radius:3px}
+.ceil{color:#a23bd6}.floorp{color:#0097b2}.ref{color:#b78a00}
 .spark{width:100%;height:40px}.spark polyline{fill:none;stroke:currentColor;stroke-width:2;vector-effect:non-scaling-stroke}
 .feed{list-style:none;margin:0;padding:0}
 .feed li{padding:9px 0;border-bottom:1px solid var(--line)}
