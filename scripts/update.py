@@ -110,6 +110,26 @@ def company_news(code):
         return []
 
 
+def profiles(codes):
+    """Sàn, tên và ngành (dữ liệu công khai, không phụ thuộc danh mục)."""
+    out = {c: {} for c in codes}
+    base = "https://api-finfo.vndirect.com.vn/v4/"
+    try:
+        q = urllib.parse.quote("code:" + ",".join(codes), safe=":,")
+        for s in json.loads(fetch(f"{base}stocks?size=500&q={q}"))["data"]:
+            out.get(s["code"], {}).update(floor=s.get("floor"), name=s.get("shortName"))
+    except Exception:
+        print("Lỗi tải thông tin sàn")
+    try:
+        for ind in json.loads(fetch(base + "industry_classification?q=industryLevel:2&size=100"))["data"]:
+            for code in str(ind.get("codeList", "")).split(","):
+                if code.strip() in out:
+                    out[code.strip()]["sector"] = ind["vietnameseName"].strip()
+    except Exception:
+        print("Lỗi tải phân ngành")
+    return out
+
+
 def market_news():
     items = []
     for url in RSS:
@@ -184,7 +204,7 @@ def analyze(h, scale):
     return {
         "price": round(price), "change": round(change, 2), "trend": trend, "score": score, "reasons": reasons,
         "ma20": ma20 and round(ma20), "ma50": ma50 and round(ma50), "ma200": ma200 and round(ma200),
-        "rsi": r and round(r), "vol20": round(vol20), "high60": round(high60),
+        "rsi": r and round(r), "vol20": round(vol20), "vol_ratio": round(v[-1] / vol20, 2) if vol20 else None, "high60": round(high60), "breakout": price > high20,
         "low20": round(min(x * scale for x in h["l"][-20:])),
         "spark": [round(x) for x in c[-60:]],
         "last_date": datetime.fromtimestamp(h["t"][-1], timezone.utc).date().isoformat(),
@@ -291,6 +311,7 @@ def main():
         prices = dict(zip(codes, pool.map(history, codes)))
         news = dict(zip(codes, pool.map(company_news, codes)))
     rights = events(codes)
+    info = profiles(codes) if codes else {}
 
     index = None
     h = history("VNINDEX")
@@ -312,7 +333,7 @@ def main():
         a["rule"] = rule(a, x["avg"], index and index["trend"])
         if (NOW.date() - datetime.fromisoformat(a["last_date"]).date()).days > 10:
             a["rule"] = {"action": "THEO DÕI", "reasons": [f"Không giao dịch từ {a['last_date']} (có thể bị đình chỉ/huỷ niêm yết)"]}
-        stocks.append({"code": code, **a, "events": ev, "news": news[code]})
+        stocks.append({"code": code, **info.get(code, {}), **a, "events": ev, "news": news[code]})
     print(f"Có giá {len(stocks)}/{len(holdings)} mã, thiếu {missing}")
     if holdings and not stocks:
         sys.exit("Không tải được giá nào: giữ nguyên báo cáo cũ")
