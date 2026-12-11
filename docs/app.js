@@ -10,11 +10,13 @@ const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? esc(u) : '#');
 const sum = (a, f) => a.reduce((t, x) => t + (f(x) || 0), 0);
 const uniq = (a) => [...new Set(a.filter(Boolean))].sort();
 
-const TITLES = { home: 'Tổng quan', rec: 'Khuyến nghị', hold: 'Danh mục', signal: 'Tín hiệu kỹ thuật', events: 'Lịch quyền',
+const TITLES = { watch: 'Mã theo dõi', home: 'Tổng quan', rec: 'Khuyến nghị', hold: 'Danh mục', signal: 'Tín hiệu kỹ thuật', events: 'Lịch quyền',
   board: 'Bảng giá trực tiếp', news: 'Tin tức', log: 'Nhật ký giao dịch', perf: 'Hiệu quả đã chốt', set: 'Cài đặt' };
 const ACTIONS = ['BÁN', 'CẮT LỖ', 'GIẢM TỶ TRỌNG', 'CHỐT LỜI MỘT PHẦN', 'MUA THÊM', 'GIỮ', 'THEO DÕI'];
 const ACTION_COLOR = { 'BÁN': 'var(--crit)', 'CẮT LỖ': 'var(--crit)', 'GIẢM TỶ TRỌNG': 'var(--serious)',
-  'CHỐT LỜI MỘT PHẦN': 'var(--warn)', 'MUA THÊM': 'var(--good)', 'GIỮ': 'var(--c1)', 'THEO DÕI': 'var(--c8)' };
+  'CHỐT LỜI MỘT PHẦN': 'var(--warn)', 'MUA THÊM': 'var(--good)', 'GIỮ': 'var(--c1)', 'THEO DÕI': 'var(--c8)',
+  'MUA': 'var(--good)', 'CHỜ MUA': 'var(--warn)', 'TRÁNH': 'var(--crit)' };
+const WATCH_ACTIONS = ['MUA', 'CHỜ MUA', 'THEO DÕI', 'TRÁNH'];
 const QUICK = {
   breakout: ['Vượt đỉnh 20 phiên', (x) => x.breakout],
   oversold: ['RSI dưới 30', (x) => x.rsi != null && x.rsi < 30],
@@ -77,6 +79,7 @@ async function loadRun() {
 
 async function savePortfolio() {
   const p = state.portfolio;
+  p.watch ||= [];
   Object.assign(p, computeHoldings(p.trades, p.manual, p.overrides), { updated: new Date().toISOString() });
   localStorage.setItem('portfolio', await encryptJson(p, state.pass));
   if (cfg.token && cfg.repo) {
@@ -85,7 +88,7 @@ async function savePortfolio() {
   } else msg('Đã lưu trên máy này. Thêm GitHub token để cập nhật hàng ngày thấy được danh mục.');
 }
 
-const empty = () => ({ trades: [], manual: [], overrides: {}, holdings: [], issues: [] });
+const empty = () => ({ trades: [], manual: [], watch: [], overrides: {}, holdings: [], issues: [] });
 
 async function load() {
   let p = null, r = null;
@@ -95,6 +98,7 @@ async function load() {
   const remote = p ? await decryptJson(p, state.pass) : null;
   const mine = local ? await decryptJson(local, state.pass).catch(() => null) : null;
   state.portfolio = (mine && (!remote || mine.updated > remote.updated) ? mine : remote) || empty();
+  state.portfolio.watch ||= [];
   state.report = r ? await decryptJson(r, state.pass) : null;
 }
 
@@ -121,7 +125,8 @@ async function unlock(pass) {
 const FLOORS = { STO: 'HOSE', STX: 'HNX', UPX: 'UPCOM' };
 
 async function loadQuotes() {
-  const codes = state.portfolio?.holdings.map((h) => h.code) || [];
+  const p = state.portfolio;
+  const codes = p ? uniq([...p.holdings, ...(p.watch || [])].map((x) => x.code)) : [];
   if (!codes.length) return;
   try {
     const r = await fetch(`https://bgapidatafeed.vps.com.vn/getliststockdata/${codes.join(',')}`, { cache: 'no-store' });
@@ -154,7 +159,8 @@ function marketOpen() {
 // Vẽ lại mà không làm mất thao tác đang dở.
 function refreshView() {
   header();
-  if (!['home', 'board', 'rec', 'hold', 'signal'].includes(state.tab)) return;
+  if (!['home', 'board', 'rec', 'hold', 'signal', 'watch'].includes(state.tab)) return;
+  if ([...document.querySelectorAll('#watch input')].some((i) => i.value)) return;
   if (['INPUT', 'SELECT'].includes(document.activeElement?.tagName) || $('#view details[open]')) return;
   const left = $('.scroll')?.scrollLeft;
   render();
@@ -199,6 +205,18 @@ function filtered() {
     : k === 'act' ? (ACTIONS.indexOf(a.act) - ACTIONS.indexOf(b.act)) * -f.dir || b.value - a.value
     : ((a[k] ?? -Infinity) - (b[k] ?? -Infinity)) * f.dir);
 }
+
+// Mã đang theo dõi (chưa mua): ghép phân tích trong báo cáo với giá trực tiếp.
+function watchRows() {
+  const rep = Object.fromEntries((state.report?.watch || []).map((s) => [s.code, s]));
+  return (state.portfolio.watch || []).map((w) => {
+    const live = state.quotes[w.code], s = rep[w.code] || {};
+    return { ...s, ...(live && { price: live.price, change: live.change, floor: s.floor || live.floor }), ...w,
+      analyzed: !!s.rule, act: s.ai?.action || s.rule?.action || null, sector: s.sector || '' };
+  }).sort((a, b) => a.code.localeCompare(b.code));
+}
+// Mã theo dõi chưa nắm giữ, để đưa thêm vào lịch quyền và tin tức.
+const watchOnly = () => watchRows().filter((w) => !state.portfolio.holdings.some((h) => h.code === w.code));
 
 // ---------- Thành phần ----------
 const kpi = (label, value, sub, color, c = '') =>
@@ -297,6 +315,78 @@ function viewHome() {
   </div>`;
 }
 
+function viewWatch() {
+  const all = watchRows();
+  const list = all.filter((x) => (!state.f.q || x.code.includes(state.f.q.toUpperCase())) && (!state.f.action || x.act === state.f.action));
+  const waiting = all.filter((x) => !x.analyzed).length;
+  const gap = (x) => (x.target && x.price ? (x.price <= x.target ? '<b class="up">✅ Đã về giá muốn mua</b>'
+    : `còn cao hơn ${((x.price / x.target - 1) * 100).toFixed(1)}%`) : '');
+  return `<section class="card"><h3>➕ Thêm mã cần theo dõi</h3><form id="watch">
+      <div class="formgrid"><input name="codes" placeholder="Mã, vd: FPT, HPG, MWG" required autocapitalize="characters">
+      <input name="target" type="number" min="0" placeholder="Giá muốn mua (đồng)">
+      <input name="note" placeholder="Lý do quan tâm"></div><button class="primary">Thêm vào danh sách</button></form>
+      <p class="muted">Nhập nhiều mã cùng lúc được. Giá muốn mua và lý do chỉ áp dụng khi thêm một mã. Nhập lại mã đã có để sửa.</p></section>
+    ${waiting ? `<section class="card">⏳ <b>${waiting} mã chưa có khuyến nghị.</b> <button id="run" class="primary">Phân tích ngay</button>
+      <p class="muted">Mất khoảng 2 phút. App cũng tự phân tích vào 15:45 các ngày thứ 2 đến thứ 6.</p></section>` : ''}
+    ${all.length ? `<section class="card filters">${search('🔍 Tìm mã')}${select('action', 'Mọi khuyến nghị', WATCH_ACTIONS)}
+      <button data-reset="1">Xoá lọc</button>${waiting ? '' : '<button id="run">Phân tích lại</button>'}</section>` : '<section class="card">Chưa theo dõi mã nào.</section>'}
+    <div class="grid">${list.map((x) => `<section class="card rec" style="--k:${ACTION_COLOR[x.act] || 'var(--c8)'}">
+      <div class="line"><span class="code">${esc(x.code)}</span>${tag(x.act)}</div>
+      <div><span class="soft">${esc(x.floor || '?')}</span>${x.sector ? `<span class="soft">${esc(x.sector)}</span>` : ''}</div>
+      <div class="line"><span><b>${x.price ? vnd(x.price) : '—'}</b> <span class="${cls(x.change)}">${pctOr(x.change)}</span></span>
+        ${x.analyzed ? `<span>Xu hướng <b>${esc(x.trend)}</b> · RSI ${x.rsi ?? '—'}</span>` : ''}</div>
+      ${x.target ? `<p>Giá muốn mua <b>${vnd(x.target)}</b> · ${gap(x)}</p>` : ''}
+      ${x.note ? `<p class="muted">📝 ${esc(x.note)}</p>` : ''}
+      ${spark(x.spark)}
+      ${x.ai ? `<p>${esc(x.ai.reason)}</p><p class="muted">⚠️ ${esc(x.ai.risk)}</p><p class="muted">🎯 ${esc(x.ai.levels)}</p>`
+        : x.analyzed ? `<p>${esc(x.rule.reasons[0])}</p>${x.rule.levels ? `<p class="muted">🎯 ${esc(x.rule.levels)}</p>` : ''}` : ''}
+      ${x.analyzed ? `<details><summary class="muted">Tất cả tín hiệu${x.ai ? ' · quy tắc: ' + esc(x.rule.action) : ''}</summary><ul>${x.rule.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>` : ''}
+      <button class="link" data-unwatch="${esc(x.code)}">Bỏ theo dõi</button>
+    </section>`).join('')}</div>
+    <p class="muted">Khuyến nghị do máy tạo, chỉ để tham khảo.</p>`;
+}
+
+async function addWatch(form) {
+  const f = Object.fromEntries(new FormData(form));
+  const codes = uniq(f.codes.toUpperCase().split(/[\s,;.]+/));
+  if (!codes.length) return;
+  // Hỏi bảng giá để loại mã gõ sai; không tải được thì vẫn nhận.
+  let known = null;
+  try {
+    const ask = codes.filter((c) => /^[A-Z0-9]{3}$/.test(c));
+    if (ask.length) known = new Set((await (await fetch(`https://bgapidatafeed.vps.com.vn/getliststockdata/${ask.join(',')}`, { cache: 'no-store' })).json()).map((q) => q.sym));
+  } catch { /* bỏ qua */ }
+  const good = codes.filter((c) => /^[A-Z0-9]{3}$/.test(c) && (!known || known.has(c)));
+  const bad = codes.filter((c) => !good.includes(c));
+  if (!good.length) throw new Error('Không tìm thấy mã: ' + bad.join(', '));
+  const list = (state.portfolio.watch ||= []);
+  for (const code of good) {
+    const extra = codes.length === 1 ? { target: num(f.target) || null, note: f.note.trim() } : {};
+    const old = list.find((w) => w.code === code);
+    if (old) Object.assign(old, extra);
+    else list.push({ code, target: null, note: '', ...extra });
+  }
+  form.reset();
+  document.activeElement?.blur();
+  await savePortfolio(); await loadQuotes(); render();
+  if (bad.length) msg('Đã thêm. Không tìm thấy mã: ' + bad.join(', '), true);
+}
+
+// Chờ lượt cập nhật vừa gọi chạy xong rồi tải báo cáo mới.
+async function followRun(previous) {
+  for (let i = 0; i < 24; i++) {
+    await new Promise((done) => setTimeout(done, 15000));
+    await loadRun();
+    header();
+    const r = state.run;
+    if (r && r.id !== previous && r.status === 'completed') {
+      if (r.conclusion !== 'success') return msg('Lần cập nhật bị lỗi.', true);
+      await load(); await loadQuotes(); render();
+      return msg('Đã cập nhật xong.');
+    }
+  }
+}
+
 function viewRec() {
   const list = filtered().filter((x) => x.act);
   if (!state.report) return '<section class="card">Chưa có báo cáo. Vào Cài đặt bấm "Cập nhật ngay".</section>';
@@ -361,7 +451,7 @@ function viewSignal() {
 
 function viewEvents() {
   const f = state.f, today = new Date().toLocaleDateString('sv');
-  const all = rows().flatMap((x) => (x.events || []).map((e) => ({ ...e, code: x.code })));
+  const all = [...rows(), ...watchOnly()].flatMap((x) => (x.events || []).map((e) => ({ ...e, code: x.code })));
   const list = all.filter((e) => (!f.q || e.code.includes(f.q.toUpperCase())) && (!f.kind || e.type === f.kind)
     && (!f.when || (f.when === 'next') === (e.date >= today))).sort((a, b) => b.date.localeCompare(a.date));
   return `<section class="card filters">${search('🔍 Tìm mã')}${select('kind', 'Mọi loại quyền', uniq(all.map((e) => e.type)))}
@@ -373,7 +463,7 @@ function viewEvents() {
 
 function viewNews() {
   const f = state.f;
-  const company = rows().flatMap((x) => (x.news || []).map((n) => ({ ...n, code: x.code, sector: x.sector })));
+  const company = [...rows(), ...watchOnly()].flatMap((x) => (x.news || []).map((n) => ({ ...n, code: x.code, sector: x.sector })));
   const all = [...company, ...(state.report?.market_news || [])].sort((a, b) => b.date.localeCompare(a.date));
   const q = f.q.toLowerCase();
   const list = all.filter((n) => (!q || (n.code || '').toLowerCase() === q || n.title.toLowerCase().includes(q))
@@ -447,7 +537,7 @@ function viewSet() {
   <section class="card"><button id="logout">Khoá app và quên mật khẩu, token trên máy này</button></section>`;
 }
 
-const VIEWS = { home: viewHome, board: viewBoard, rec: viewRec, hold: viewHold, signal: viewSignal, events: viewEvents, news: viewNews, log: viewLog, perf: viewPerf, set: viewSet };
+const VIEWS = { watch: viewWatch, home: viewHome, board: viewBoard, rec: viewRec, hold: viewHold, signal: viewSignal, events: viewEvents, news: viewNews, log: viewLog, perf: viewPerf, set: viewSet };
 
 function header() {
   const run = state.run, rep = state.report;
@@ -499,6 +589,11 @@ document.addEventListener('click', (ev) => attempt(async () => {
   if (d.quick) { f.quick = f.quick === d.quick ? '' : d.quick; return render(); }
   if (d.sort) { f.dir = f.sort === d.sort ? -f.dir : -1; f.sort = d.sort; return render(); }
   if (d.more) { f.limit += 200; return render(); }
+  if (d.unwatch) {
+    if (!confirm(`Bỏ theo dõi ${d.unwatch}?`)) return;
+    p.watch = p.watch.filter((w) => w.code !== d.unwatch);
+    await savePortfolio(); return render();
+  }
   if (d.edit) {
     const h = p.holdings.find((x) => x.code === d.edit);
     const q = prompt(`${d.edit}: số lượng thực tế (0 = đã bán hết, để trống = tính lại từ nhật ký)`, h.qty);
@@ -519,19 +614,22 @@ document.addEventListener('click', (ev) => attempt(async () => {
     cfg.repo = $('#repo').value.trim(); cfg.token = $('#token').value.trim(); saveCfg();
     // Không ghi đè danh mục đã có trên GitHub bằng danh mục rỗng.
     const remote = await readFile('portfolio.enc');
-    if (!p.trades.length && !p.manual.length && remote) { await load(); msg('Đã tải danh mục từ GitHub.'); }
-    else if (p.trades.length || p.manual.length) await savePortfolio();
+    if (!p.trades.length && !p.manual.length && !p.watch?.length && remote) { await load(); msg('Đã tải danh mục từ GitHub.'); }
+    else if (p.trades.length || p.manual.length || p.watch?.length) await savePortfolio();
     else msg('Đã lưu kết nối.');
     await loadRun();
     return render();
   }
   if (t.id === 'run') {
-    if (!cfg.token) throw new Error('Máy này chưa có token: dán token vào ô phía trên rồi bấm "Lưu kết nối".');
+    if (!cfg.token) throw new Error('Máy này chưa có token: vào Cài đặt, dán token rồi bấm "Lưu kết nối".');
     // Ghi lại danh mục bằng đúng mật khẩu đang dùng trước khi chạy.
-    if (p.trades.length || p.manual.length) await savePortfolio();
+    if (p.trades.length || p.manual.length || p.watch?.length) await savePortfolio();
+    await loadRun();
+    const previous = state.run?.id;
     const r = await gh('actions/workflows/daily.yml/dispatches',{ method: 'POST', body: JSON.stringify({ ref: 'main' }) });
     if (!r.ok) throw new Error('Không gọi được workflow: HTTP ' + r.status);
-    msg('Đã yêu cầu cập nhật. Mở lại app sau vài phút.');
+    msg('Đã yêu cầu cập nhật. Giữ app mở khoảng 2 phút, kết quả sẽ tự hiện.');
+    followRun(previous);
   }
   if (t.id === 'copypass') {
     await navigator.clipboard.writeText(state.pass);
@@ -561,6 +659,7 @@ document.addEventListener('submit', (ev) => {
       if (pass.length < 12) return msg('Mật khẩu cần ít nhất 12 ký tự.', true);
       return unlock(pass);
     }
+    if (ev.target.id === 'watch') return addWatch(ev.target);
     const f = Object.fromEntries(new FormData(ev.target));
     state.portfolio.manual.push({ row: Date.now(), side: f.side, code: f.code.toUpperCase(), date: f.date,
       qty: num(f.qty), price: num(f.price), fee: num(f.fee), note: f.note });
