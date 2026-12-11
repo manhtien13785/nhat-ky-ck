@@ -11,7 +11,7 @@ const sum = (a, f) => a.reduce((t, x) => t + (f(x) || 0), 0);
 const uniq = (a) => [...new Set(a.filter(Boolean))].sort();
 
 const TITLES = { home: 'Tổng quan', rec: 'Khuyến nghị', hold: 'Danh mục', signal: 'Tín hiệu kỹ thuật', events: 'Lịch quyền',
-  news: 'Tin tức', log: 'Nhật ký giao dịch', perf: 'Hiệu quả đã chốt', set: 'Cài đặt' };
+  board: 'Bảng giá trực tiếp', news: 'Tin tức', log: 'Nhật ký giao dịch', perf: 'Hiệu quả đã chốt', set: 'Cài đặt' };
 const ACTIONS = ['BÁN', 'CẮT LỖ', 'GIẢM TỶ TRỌNG', 'CHỐT LỜI MỘT PHẦN', 'MUA THÊM', 'GIỮ', 'THEO DÕI'];
 const ACTION_COLOR = { 'BÁN': 'var(--crit)', 'CẮT LỖ': 'var(--crit)', 'GIẢM TỶ TRỌNG': 'var(--serious)',
   'CHỐT LỜI MỘT PHẦN': 'var(--warn)', 'MUA THÊM': 'var(--good)', 'GIỮ': 'var(--c1)', 'THEO DÕI': 'var(--c8)' };
@@ -25,7 +25,7 @@ const QUICK = {
 
 const noFilter = () => ({ q: '', sector: '', floor: '', action: '', trend: '', pl: '', quick: '', sort: 'value', dir: -1,
   side: '', year: '', kind: '', when: '', scope: '', limit: 100 });
-const state = { portfolio: null, report: null, run: null, tab: 'home', pass: '', f: noFilter() };
+const state = { portfolio: null, report: null, quotes: {}, index: null, quoteAt: null, quoteError: false, run: null, tab: 'home', pass: '', f: noFilter() };
 const cfg = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!cfg.repo && location.hostname.endsWith('.github.io'))
   cfg.repo = location.hostname.split('.')[0] + '/' + location.pathname.split('/')[1];
@@ -113,15 +113,67 @@ async function unlock(pass) {
   msg('');
   if (!state.portfolio.holdings.length) state.tab = 'set';
   render();
-  await loadRun();
-  header();
+  await Promise.all([loadQuotes(), loadRun()]);
+  refreshView();
 }
+
+// ---------- Giá trực tiếp (bảng giá VPS; TCBS không cho web ngoài truy cập) ----------
+const FLOORS = { STO: 'HOSE', STX: 'HNX', UPX: 'UPCOM' };
+
+async function loadQuotes() {
+  const codes = state.portfolio?.holdings.map((h) => h.code) || [];
+  if (!codes.length) return;
+  try {
+    const r = await fetch(`https://bgapidatafeed.vps.com.vn/getliststockdata/${codes.join(',')}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    for (const q of await r.json()) {
+      const ref = q.r * 1000, price = (q.lastPrice || q.r) * 1000;
+      if (!price) continue;
+      state.quotes[q.sym] = { price: Math.round(price), change: ref ? (price / ref - 1) * 100 : 0, ref: Math.round(ref),
+        ceil: Math.round(q.c * 1000), low: Math.round(q.f * 1000), high: +q.highPrice * 1000, bottom: +q.lowPrice * 1000,
+        volume: q.lot * 10, floor: FLOORS[q.marketId] };
+    }
+    state.quoteAt = new Date();
+    state.quoteError = false;
+  } catch {
+    state.quoteError = true;
+  }
+  try {
+    const [d] = await (await fetch('https://bgapidatafeed.vps.com.vn/getlistindexdetail/10', { cache: 'no-store' })).json();
+    state.index = { close: d.cIndex, change: (d.cIndex / d.oIndex - 1) * 100 };
+  } catch { /* giữ số cũ */ }
+}
+
+// Giờ giao dịch theo giờ Việt Nam, thứ 2 đến thứ 6.
+function marketOpen() {
+  const vn = new Date(Date.now() + 7 * 36e5);
+  const min = vn.getUTCHours() * 60 + vn.getUTCMinutes();
+  return vn.getUTCDay() % 6 !== 0 && min >= 540 && min <= 905;
+}
+
+// Vẽ lại mà không làm mất thao tác đang dở.
+function refreshView() {
+  header();
+  if (!['home', 'board', 'rec', 'hold', 'signal'].includes(state.tab)) return;
+  if (['INPUT', 'SELECT'].includes(document.activeElement?.tagName) || $('#view details[open]')) return;
+  const left = $('.scroll')?.scrollLeft;
+  render();
+  if (left) $('.scroll').scrollLeft = left;
+}
+
+setInterval(async () => {
+  if ($('#app').hidden || document.hidden || !marketOpen()) return;
+  await loadQuotes();
+  refreshView();
+}, 20000);
 
 // ---------- Dữ liệu hiển thị ----------
 function rows() {
   const stocks = Object.fromEntries((state.report?.stocks || []).map((s) => [s.code, s]));
   const list = state.portfolio.holdings.map((h) => {
-    const s = stocks[h.code] || {};
+    const live = state.quotes[h.code];
+    const s = { ...stocks[h.code], ...(live && { price: live.price, change: live.change, ref: live.ref, ceil: live.ceil, low: live.low,
+      high: live.high, bottom: live.bottom, volume: live.volume, floor: stocks[h.code]?.floor || live.floor }) };
     const cost = h.avg * h.qty;
     const value = s.price ? s.price * h.qty : cost;
     return { ...s, ...h, value, cost, gain: s.price ? value - cost : null,
@@ -219,19 +271,20 @@ function viewHome() {
   const priced = all.filter((x) => x.gain != null);
   const value = sum(all, (x) => x.value), cost = sum(priced, (x) => x.cost);
   const gain = sum(priced, (x) => x.gain), today = sum(priced, (x) => x.today);
+  const has = priced.length > 0, index = state.index || rep?.index;
   const byGain = [...priced].sort((a, b) => b.gain - a.gain);
   const gbar = (x) => ({ label: x.code, value: x.gain, tip: `${x.code}: ${vnd(x.gain)} đ (${pctOr(x.pnl)})` });
   const acts = ACTIONS.map((a) => [a, all.filter((x) => x.act === a).length]).filter((a) => a[1]);
   const top = [...all].sort((a, b) => b.value - a.value);
   const top5 = value ? (sum(top.slice(0, 5), (x) => x.value) / value) * 100 : 0;
   return `<div class="kpis">
-    ${kpi(rep ? 'Giá trị danh mục' : 'Giá trị (theo giá vốn)', short(value), vnd(value) + ' đ', 'var(--c1)')}
-    ${kpi('Lãi/lỗ tạm tính', rep ? short(gain) : '—', rep && cost ? pct((gain / cost) * 100) : 'chờ cập nhật giá', 'var(--c7)', cls(gain))}
-    ${kpi('Phiên gần nhất', rep ? short(today) : '—', rep && value ? pct((today / (value - today)) * 100) : '', 'var(--c3)', cls(today))}
+    ${kpi(has ? 'Giá trị danh mục' : 'Giá trị (theo giá vốn)', short(value), vnd(value) + ' đ', 'var(--c1)')}
+    ${kpi('Lãi/lỗ tạm tính', has ? short(gain) : '—', has && cost ? pct((gain / cost) * 100) : 'chờ cập nhật giá', 'var(--c7)', cls(gain))}
+    ${kpi('Hôm nay', has ? short(today) : '—', has && value ? pct((today / (value - today)) * 100) : '', 'var(--c3)', cls(today))}
     ${kpi('Số mã', all.length, `Top 5 chiếm ${top5.toFixed(0)}%`, 'var(--c2)')}
-    ${kpi('VN-Index', rep?.index ? vnd(rep.index.close) : '—', rep?.index ? `${pct(rep.index.change)} · xu hướng ${rep.index.trend.toLowerCase()}` : '', 'var(--c4)', cls(rep?.index?.change))}
+    ${kpi('VN-Index', index ? vnd(index.close) : '—', index ? `${pct(index.change)}${rep?.index ? ' · xu hướng ' + rep.index.trend.toLowerCase() : ''}` : '', 'var(--c4)', cls(index?.change))}
   </div>
-  ${!rep ? '<section class="card">⏳ <b>Chưa có giá và khuyến nghị.</b> Xem trạng thái cập nhật ở đầu trang, rồi vào Cài đặt bấm "Cập nhật ngay".</section>' : ''}
+  ${!rep ? '<section class="card">⏳ <b>Chưa có khuyến nghị, ngành và tin tức.</b> Xem trạng thái cập nhật ở đầu trang, rồi vào Cài đặt bấm "Cập nhật ngay".</section>' : ''}
   ${rep ? `<section class="card"><h3>🤖 Nhận định</h3>${rep.ai ? `<p>${esc(rep.ai.market)}</p><p>${esc(rep.ai.summary)}</p><ol>${rep.ai.priorities.map((p) => `<li>${esc(p)}</li>`).join('')}</ol>`
     : `<p class="muted">Chưa có nhận định của Claude: ${esc(rep.ai_error || 'chưa cấu hình ANTHROPIC_API_KEY')}.</p>`}</section>` : ''}
   ${acts.length ? `<section class="card"><h3>Phân bố khuyến nghị</h3><div class="stack">${acts.map(([a, n]) => `<i style="--n:${n};--k:${ACTION_COLOR[a]}" data-tip="${a}: ${n} mã"></i>`).join('')}</div>
@@ -239,7 +292,7 @@ function viewHome() {
   <div class="two">
     <section class="card"><h3>Tỷ trọng theo ngành</h3>${donut(allocation(all, 'sector'))}</section>
     <section class="card"><h3>Tỷ trọng theo mã</h3>${donut(allocation(all, 'code'))}</section>
-    ${rep ? `<section class="card"><h3>🚀 Lãi nhiều nhất</h3>${bars(byGain.filter((x) => x.gain > 0).slice(0, 8).map(gbar), short)}</section>
+    ${has ? `<section class="card"><h3>🚀 Lãi nhiều nhất</h3>${bars(byGain.filter((x) => x.gain > 0).slice(0, 8).map(gbar), short)}</section>
     <section class="card"><h3>🔻 Lỗ nhiều nhất</h3>${bars(byGain.filter((x) => x.gain < 0).reverse().slice(0, 8).map(gbar), short)}</section>` : ''}
   </div>`;
 }
@@ -268,13 +321,29 @@ function viewHold() {
   return `${stockFilters(false)}
   <div class="kpis">${kpi('Giá trị đang lọc', short(value), `${list.length} mã`, 'var(--c1)')}
     ${kpi('Vốn', short(sum(list, (x) => x.cost)), '', 'var(--c2)')}
-    ${kpi('Lãi/lỗ', state.report ? short(gain) : '—', cost && state.report ? pct((gain / cost) * 100) : '', 'var(--c7)', cls(gain))}</div>
+    ${kpi('Lãi/lỗ', cost ? short(gain) : '—', cost ? pct((gain / cost) * 100) : '', 'var(--c7)', cls(gain))}</div>
   <p class="muted count">Chạm một dòng để sửa số lượng, giá vốn. Chạm tiêu đề cột để sắp xếp.</p>
   <section class="card scroll"><table><tr>${th('code', 'Mã')}<th>SL</th><th>Giá vốn</th><th>Giá</th>${th('change', 'Hôm nay')}${th('value', 'Giá trị')}<th>Tỷ trọng</th>${th('pnl', '% Lãi/lỗ')}<th>Lãi/lỗ</th>${th('act', 'Khuyến nghị')}</tr>
   ${list.map((x) => `<tr data-edit="${esc(x.code)}"><td><b>${esc(x.code)}</b><br><span class="muted">${esc(x.floor || '')}</span></td>
     <td>${vnd(x.qty)}</td><td>${vnd(x.avg)}</td><td>${x.price ? vnd(x.price) : '—'}</td><td class="${cls(x.change)}">${pctOr(x.change)}</td>
     <td>${short(x.value)}</td><td>${x.weight.toFixed(1)}%</td><td class="${cls(x.pnl)}">${pctOr(x.pnl)}</td>
     <td class="${cls(x.gain)}">${x.gain == null ? '—' : short(x.gain)}</td><td>${tag(x.act)}</td></tr>`).join('')}</table></section>`;
+}
+
+const priceClass = (x, v) => (!v ? '' : v >= x.ceil ? 'ceil' : v <= x.low ? 'floorp' : v > x.ref ? 'up' : v < x.ref ? 'down' : 'ref');
+
+function viewBoard() {
+  const list = filtered().filter((x) => x.ref);
+  const cell = (x, v) => `<td class="${priceClass(x, v)}">${v ? vnd(v) : '—'}</td>`;
+  return `${stockFilters(false)}
+  <p class="muted count">${list.length} mã · <span class="ceil">Trần</span> · <span class="up">Tăng</span> · <span class="ref">Tham chiếu</span> · <span class="down">Giảm</span> · <span class="floorp">Sàn</span> · nguồn: bảng giá VPS</p>
+  ${state.quoteError ? '<section class="card down">Không tải được giá trực tiếp, đang hiện số lần trước.</section>' : ''}
+  <section class="card scroll"><table><tr>${th('code', 'Mã')}<th>Trần</th><th>Sàn</th><th>TC</th><th>Giá khớp</th><th>+/−</th>${th('change', '%')}<th>Cao</th><th>Thấp</th><th>Khối lượng</th><th>Lãi/lỗ hôm nay</th></tr>
+  ${list.map((x) => `<tr><td><b class="${priceClass(x, x.price)}">${esc(x.code)}</b><br><span class="muted">${esc(x.floor || '')}</span></td>
+    <td class="ceil">${vnd(x.ceil)}</td><td class="floorp">${vnd(x.low)}</td><td class="ref">${vnd(x.ref)}</td>
+    <td class="${priceClass(x, x.price)}"><b>${vnd(x.price)}</b></td><td class="${priceClass(x, x.price)}">${x.price > x.ref ? '+' : ''}${vnd(x.price - x.ref)}</td>
+    <td class="${priceClass(x, x.price)}">${pct(x.change)}</td>${cell(x, x.high)}${cell(x, x.bottom)}<td>${vnd(x.volume)}</td>
+    <td class="${cls(x.today)}">${x.today == null ? '—' : short(x.today)}</td></tr>`).join('')}</table></section>`;
 }
 
 function viewSignal() {
@@ -378,7 +447,7 @@ function viewSet() {
   <section class="card"><button id="logout">Khoá app và quên mật khẩu, token trên máy này</button></section>`;
 }
 
-const VIEWS = { home: viewHome, rec: viewRec, hold: viewHold, signal: viewSignal, events: viewEvents, news: viewNews, log: viewLog, perf: viewPerf, set: viewSet };
+const VIEWS = { home: viewHome, board: viewBoard, rec: viewRec, hold: viewHold, signal: viewSignal, events: viewEvents, news: viewNews, log: viewLog, perf: viewPerf, set: viewSet };
 
 function header() {
   const run = state.run, rep = state.report;
@@ -390,7 +459,8 @@ function header() {
       : `<span class="pill bad">❌ Lần cập nhật ${at} bị lỗi</span>`;
   }
   $('#title').textContent = TITLES[state.tab];
-  $('#sub').innerHTML = `<span class="pill">${rep ? 'Giá lúc ' + esc(rep.generated) : 'Chưa có dữ liệu giá'}</span>${status}`;
+  const live = state.quoteAt ? `<span class="pill">${marketOpen() ? '🟢 Giá trực tiếp' : 'Giá chốt'} ${state.quoteAt.toLocaleTimeString('vi-VN')}</span>` : '';
+  $('#sub').innerHTML = `${live}<span class="pill">${rep ? 'Báo cáo ' + esc(rep.generated) : 'Chưa có báo cáo'}</span>${status}`;
 }
 
 function render() {
@@ -479,7 +549,7 @@ document.addEventListener('change', (ev) => attempt(async () => {
   if (el.id === 'file' && el.files[0]) {
     msg('Đang đọc file…');
     state.portfolio.trades = parseTrades(await readXlsx(await el.files[0].arrayBuffer()));
-    await savePortfolio(); render();
+    await savePortfolio(); await loadQuotes(); render();
   } else if (el.dataset.f && el.dataset.f !== 'q') setFilter(el);
 }));
 
